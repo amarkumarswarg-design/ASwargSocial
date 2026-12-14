@@ -76,7 +76,7 @@ if (webpush && VAPID_PUBLIC_KEY && VAPID_PRIVATE_KEY) {
   }
 }
 
-async function sendPushToUser(userId, { title = 'Swarg Social', body = '', url = '/', tag = 'swarg-push' } = {}) {
+async function sendPushToUser(userId, { title = 'Swarg Social', body = '', icon = '', url = '/', tag = 'swarg-push' } = {}) {
   if (!pushEnabled || !webpush || !userId) {
     return { totalSubs: 0, sent: 0, failed: 0, errors: ['Push not enabled on server'] };
   }
@@ -90,7 +90,7 @@ async function sendPushToUser(userId, { title = 'Swarg Social', body = '', url =
       return { totalSubs: 0, sent: 0, failed: 0, errors: ['No subscribed device found for this account'] };
     }
 
-    const payload = JSON.stringify({ title, body, url, tag });
+    const payload = JSON.stringify({ title, body, icon: icon || '/icons/icon-192.png', url, tag });
     const deadEndpoints = [];
     let sent = 0;
     let failed = 0;
@@ -276,7 +276,7 @@ app.post('/api/push/test', authMiddleware, async (req, res) => {
       }
       setTimeout(() => {
         sendPushToUser(req.user._id, {
-          title: 'Swarg Social 🔔',
+          title: 'Swarg Social',
           body: `Background Push Test (${delaySec}s delay) — working even with Chrome closed!`,
           tag: 'swarg-test-delayed'
         }).catch(() => {});
@@ -284,7 +284,7 @@ app.post('/api/push/test', authMiddleware, async (req, res) => {
       return res.json({ scheduled: true, delaySeconds: delaySec, subscribedDevices: count });
     }
     const result = await sendPushToUser(req.user._id, {
-      title: 'Swarg Social 🔔',
+      title: 'Swarg Social',
       body: 'Background Chrome push notifications are working!',
       tag: 'swarg-test'
     });
@@ -399,7 +399,7 @@ io.on('connection', (socket) => {
         });
         await notification.save();
         io.to(to).emit('new notification', { notification });
-        sendPushToUser(to, { title: message.sender.name, body: message.content || '📷 Sent a photo', tag: `swarg-pm-${socket.userId}` });
+        sendPushToUser(to, { title: message.sender.name, body: message.content || 'Sent a photo', icon: message.sender.profilePic || '', tag: `swarg-pm-${socket.userId}` });
       }
     } catch (err) {
       console.error('Socket private message error:', err);
@@ -1050,7 +1050,7 @@ app.post('/api/follow/:userId', authMiddleware, async (req, res) => {
     });
     await notification.save();
     io.to(req.params.userId).emit('new notification', { notification });
-    sendPushToUser(req.params.userId, { title: 'New Follower', body: `${req.user.name} started following you`, tag: 'swarg-follow' });
+    sendPushToUser(req.params.userId, { title: req.user.name, body: 'Started following you', icon: req.user.profilePic || '', tag: 'swarg-follow' });
 
     res.json({ message: 'Followed' });
   } catch (err) {
@@ -1958,7 +1958,7 @@ app.put('/api/posts/:postId/like', authMiddleware, async (req, res) => {
       });
       await notification.save();
       io.to(post.user.toString()).emit('new notification', { notification });
-      sendPushToUser(post.user, { title: 'Swarg Social', body: `${req.user.name} liked your post`, tag: 'swarg-like' });
+      sendPushToUser(post.user, { title: req.user.name, body: 'Liked your post', icon: req.user.profilePic || '', tag: 'swarg-like' });
     }
 
     res.json({ likes: post.likes, liked: index === -1 });
@@ -1987,7 +1987,7 @@ app.post('/api/posts/:postId/comment', authMiddleware, async (req, res) => {
       });
       await notification.save();
       io.to(post.user.toString()).emit('new notification', { notification });
-      sendPushToUser(post.user, { title: 'New Comment', body: `${req.user.name}: ${text.substring(0, 60)}`, tag: 'swarg-comment' });
+      sendPushToUser(post.user, { title: req.user.name, body: `Commented: ${text.substring(0, 60)}`, icon: req.user.profilePic || '', tag: 'swarg-comment' });
     }
     notifyMentions(text, req.user, post._id).catch(() => {});
 

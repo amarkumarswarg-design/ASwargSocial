@@ -1,4 +1,4 @@
-const CACHE_NAME = 'swarg-cache-v5.0';
+const CACHE_NAME = 'swarg-cache-v5.2';
 
 self.addEventListener('install', (event) => {
   self.skipWaiting();
@@ -45,11 +45,11 @@ self.addEventListener('push', (event) => {
 
   const options = {
     body: data.body || 'New activity on Swarg Social',
-    icon: '/icons/icon-192.png',
-    badge: '/icons/icon-192.png',
+    icon: data.icon || '/icons/icon-192.png',
+    badge: '/icons/badge-72.png',
     vibrate: [200, 100, 200],
     tag: data.tag || 'swarg-push',
-    renotify: true,
+    renotify: false,
     requireInteraction: false,
     data: { url: data.url || '/' }
   };
