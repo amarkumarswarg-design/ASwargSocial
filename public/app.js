@@ -3153,10 +3153,10 @@ function renderChatWindowShell({ avatarHtml, titleHtml, subtitleText, subtitleCo
         </div>
 
         <div class="chat-input-area">
-          <input type="file" id="chat-media-input" accept="image/*" hidden onchange="sendChatImage(event)">
+          <input type="file" id="chat-media-input" accept="image/*,audio/*,.pdf,.doc,.docx,.txt,.zip" hidden onchange="sendChatImage(event)">
           <input type="text" id="chat-text-input" placeholder="Type a message..." autocomplete="off">
           <button type="button" class="btn-icon" onclick="startVoiceRecording()" title="Voice Message"><i class="fas fa-microphone"></i></button>
-          <button type="button" class="btn-icon" onclick="document.getElementById('chat-media-input').click()" title="Send Image"><i class="fas fa-image"></i></button>
+          <button type="button" class="btn-icon" onclick="document.getElementById('chat-media-input').click()" title="Send Photo, Song, PDF or File"><i class="fas fa-paperclip"></i></button>
           <button type="button" id="send-chat" onclick="sendChatMessage()" aria-label="Send"><i class="fas fa-paper-plane"></i></button>
         </div>
       </div>
@@ -3302,9 +3302,20 @@ function appendMessageToChat(m, scroll = true) {
   const isRead = Array.isArray(m.readBy) && m.readBy.length > 1;
   const mediaHtml = (m.media || []).map(item => {
     if (item.type === 'audio') {
-      return `<audio controls src="${escapeHtml(item.url)}" class="chat-audio-player"></audio>`;
+      const label = item.name ? `<div style="font-size:0.75rem;opacity:0.85;margin-bottom:3px;word-break:break-word;">🎵 ${escapeHtml(item.name)}</div>` : '';
+      return `<div style="margin-top:4px;">${label}<audio controls preload="metadata" src="${escapeHtml(item.url)}" class="chat-audio-player"></audio></div>`;
     }
-    return `<img src="${escapeHtml(item.url)}" style="max-width:100%;max-height:240px;border-radius:12px;margin-top:4px;display:block;">`;
+    if (item.type === 'file') {
+      const sz = item.size ? (item.size > 1048576 ? (item.size/1048576).toFixed(1)+' MB' : Math.max(1, Math.round(item.size/1024))+' KB') : '';
+      return `<a href="${escapeHtml(item.url)}" target="_blank" rel="noopener" download="${escapeHtml(item.name || 'document')}" style="display:flex;align-items:center;gap:10px;background:rgba(255,255,255,0.1);border:1px solid rgba(255,255,255,0.18);padding:9px 12px;border-radius:10px;margin-top:4px;text-decoration:none;color:inherit;">
+        <span style="font-size:1.4rem;">📄</span>
+        <span style="min-width:0;flex:1;">
+          <div style="font-size:0.84rem;font-weight:600;word-break:break-word;">${escapeHtml(item.name || 'Document')}</div>
+          ${sz ? `<div style="font-size:0.7rem;opacity:0.7;">${sz} · Tap to open</div>` : `<div style="font-size:0.7rem;opacity:0.7;">Tap to open / download</div>`}
+        </span>
+      </a>`;
+    }
+    return `<a href="${escapeHtml(item.url)}" target="_blank" rel="noopener"><img src="${escapeHtml(item.url)}" loading="lazy" style="max-width:100%;max-height:240px;border-radius:12px;margin-top:4px;display:block;"></a>`;
   }).join('');
 
   const div = document.createElement('div');
@@ -3387,21 +3398,48 @@ function sendChatMessage() {
 async function sendChatImage(e) {
   const file = e.target.files?.[0];
   const targetChat = activeChat ? { ...activeChat } : null;
+  e.target.value = '';
   if (!file || !targetChat || !socket) return;
+
+  if (file.size > 10 * 1024 * 1024) {
+    showToast('File 10 MB se chhoti honi chahiye.', 'error');
+    return;
+  }
+
   try {
-    const dataUrl = await compressImageFile(file, 960, 0.72);
+    let dataUrl = '';
+    let mediaType = 'file';
+    if (file.type && file.type.startsWith('image/')) {
+      mediaType = 'image';
+      dataUrl = await compressImageFile(file, 960, 0.72);
+    } else {
+      if ((file.type && file.type.startsWith('audio/')) || /\.(mp3|m4a|wav|ogg|aac|flac)$/i.test(file.name)) {
+        mediaType = 'audio';
+      } else {
+        mediaType = 'file';
+      }
+      dataUrl = await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onerror = () => reject(new Error('Could not read file'));
+        reader.onload = () => resolve(reader.result);
+        reader.readAsDataURL(file);
+      });
+    }
+
     appendMessageToChat({
       _pending: true,
       sender: currentUser,
       content: '',
-      media: [{ url: dataUrl, type: 'image' }],
+      media: [{ url: dataUrl, type: mediaType, name: file.name, size: file.size, mime: file.type }],
       createdAt: new Date().toISOString()
     });
+
     const uploaded = await apiFetch('/api/chat/upload', {
       method: 'POST',
-      body: JSON.stringify({ dataUrl, type: 'image' })
+      body: JSON.stringify({ dataUrl, type: mediaType, filename: file.name })
     });
-    if (!uploaded?.media?.url) throw new Error('Image upload failed');
+    if (!uploaded?.media?.url) throw new Error('Server upload failed');
+
     if (targetChat.type === 'private') {
       socket.emit('private message', { to: targetChat.id, content: '', media: [uploaded.media] });
     } else {
@@ -3414,9 +3452,8 @@ async function sendChatImage(e) {
       const st = pend.querySelector('.message-status');
       if (st) { st.textContent = '⚠ Failed'; st.style.color = '#ef4444'; }
     }
-    showToast('Photo send failed: ' + (err.message || 'Network error'), 'error');
+    showToast('Send failed: ' + (err.message || 'Network error'), 'error');
   }
-  e.target.value = '';
 }
 
 // ========== Group Info & Settings ==========
