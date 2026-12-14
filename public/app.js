@@ -1,82 +1,74 @@
-// ==================== Configuration ====================
-// PWA Service Worker Registration
-if ('serviceWorker' in navigator) {
-  window.addEventListener('load', () => {
-    navigator.serviceWorker.register('/sw.js').catch(() => {});
-  });
-}
+/* ==========================================================================
+   Swarg Social v4.0 — Frontend Engine
+   Features: Secret AI QA Sandbox, @amar Owner Pro Panel, Instagram SVG Blue Tick,
+   Overhauled Notifications w/ Live Badges, Mobile-First 100dvh Chat w/ Typing,
+   Interactive Polls, Multi-Reactions, Double-Tap Like, Hashtags/Mentions,
+   Private Accounts, Profile Cover Banners, Dark/Midnight/Light Themes.
+   ========================================================================== */
 
-const API_BASE = '';
-let socket = null;
+let token = localStorage.getItem('token');
 let currentUser = null;
-let currentChatUser = null;
-let currentGroup = null;
-let activeChatId = null;
-let activeGroupId = null;
+let socket = null;
+let currentView = 'feed';
+let activeChat = null; // { type: 'private'|'group', id, chatId, user, group }
 let cropper = null;
-let currentPostId = null;
-let editingPostId = null;
-let unsavedChanges = false;
-let historyStack = [];
+let croppedDpData = null;
+let pendingPostMedia = [];
+let pendingEditDp = null;
+let pendingEditCover = null;
+let pendingGroupCreateDp = null;
+let pendingGroupEditDp = null;
+let selectedGroupMembers = [];
+let currentCommentPostId = null;
+let currentEditPostId = null;
+let currentStory = null;
+let currentGroupSettingsId = null;
+
 let onlineUserIds = new Set();
-let userBookmarks = new Set();
+let bookmarkedPostIds = new Set();
 let feedPage = 1;
 let feedHasMore = true;
-let searchSeq = 0;
+let activeTagFilter = '';
+let unreadNotifCount = 0;
+let unreadChatCount = 0;
+let typingTimeout = null;
+let isCurrentlyTyping = false;
+let searchDebounce = null;
+let memberSearchDebounce = null;
+let ownerUsersCache = [];
+let lastTapTime = 0;
+let lastTapPostId = null;
 
-// In-flight locks for optimistic UI
-const pendingLikes = new Set();
-const pendingBookmarks = new Set();
-const pendingFollows = new Set();
+const POST_REACTIONS = ['❤️', '😂', '🔥', '😮', '😢'];
+const THEMES = ['dark', 'midnight', 'light'];
+const THEME_LABELS = { dark: 'Dark', midnight: 'Midnight', light: 'Light' };
 
-// Lightweight client-side view cache (15s TTL)
-const viewCache = {
-  feed: { data: null, stories: null, ts: 0 },
-  users: { data: null, ts: 0 },
-  notifications: { data: null, ts: 0 },
-  chats: { data: null, ts: 0 }
-};
-const CACHE_TTL = 15000;
-
-function invalidateCache(keys) {
-  (keys || Object.keys(viewCache)).forEach(k => {
-    if (viewCache[k]) viewCache[k].ts = 0;
-  });
+// ========== Official SVG Badges ==========
+function getVerifiedBadgeSvg() {
+  return `<span class="verified-badge-svg" title="Verified Account"><svg viewBox="0 0 24 24" width="17" height="17" aria-hidden="true"><path fill="#0095F6" d="M12 1.5l2.25 1.85 2.9-.35 1.15 2.68 2.68 1.15-.35 2.9L22.5 12l-1.85 2.25.35 2.9-2.68 1.15-1.15 2.68-2.9-.35L12 22.5l-2.25-1.85-2.9.35-1.15-2.68-2.68-1.15.35-2.9L1.5 12l1.85-2.25-.35-2.9 2.68-1.15 1.15-2.68 2.9.35L12 1.5z"/><path fill="#FFFFFF" d="M10.4 15.6l-3.1-3.1 1.35-1.35 1.75 1.75 4.85-4.85 1.35 1.35-6.2 6.2z"/></svg></span>`;
 }
 
-// DOM Elements (cached on DOMContentLoaded)
-let loadingEl, authContainer, mainContainer, contentArea, bottomNavItems, fabCreate;
+function getOwnerBadgeSvg() {
+  return `<span class="owner-badge-svg" title="Owner of Swarg Social"><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><defs><linearGradient id="swargGoldGrad" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="0%" stop-color="#fde047"/><stop offset="50%" stop-color="#f59e0b"/><stop offset="100%" stop-color="#d97706"/></linearGradient></defs><path fill="url(#swargGoldGrad)" d="M3 18h18v2H3v-2zm0-2l2-9 4.5 4L12 5l2.5 6L19 7l2 9H3z"/></svg></span>`;
+}
 
-// ==================== Helper Functions ====================
-function showLoading() { loadingEl?.classList.remove('hidden'); }
-function hideLoading() { loadingEl?.classList.add('hidden'); }
-
-function getToken() { return localStorage.getItem('token'); }
-function setToken(token) {
-  if (token) localStorage.setItem('token', token);
-  else {
-    localStorage.removeItem('token');
-    localStorage.removeItem('swarg_user');
+function renderBadges(user) {
+  if (!user) return '';
+  let html = '';
+  if (user.verified || (user.username && user.username.toLowerCase() === 'amar')) {
+    html += getVerifiedBadgeSvg();
   }
-}
-
-function getCachedUser() {
-  try {
-    const raw = localStorage.getItem('swarg_user');
-    return raw ? JSON.parse(raw) : null;
-  } catch {
-    return null;
+  if (user.ownerBadge || (user.username && user.username.toLowerCase() === 'amar')) {
+    html += getOwnerBadgeSvg();
   }
+  return html;
 }
 
-function setCachedUser(user) {
-  if (user) {
-    try { localStorage.setItem('swarg_user', JSON.stringify(user)); } catch {}
-  } else {
-    localStorage.removeItem('swarg_user');
-  }
+function isOwner() {
+  return Boolean(currentUser && currentUser.username && currentUser.username.toLowerCase() === 'amar');
 }
 
+// ========== Utilities ==========
 function escapeHtml(str) {
   if (str === null || str === undefined) return '';
   return String(str)
@@ -87,58 +79,102 @@ function escapeHtml(str) {
     .replace(/'/g, '&#39;');
 }
 
-function sanitizePreview(text) {
+function formatPostText(text) {
   if (!text) return '';
-  // Remove replacement characters and non-printable control chars that render as boxes
-  const cleaned = String(text).replace(/[\uFFFD\u0000-\u001F\u007F-\u009F]/g, '').trim();
-  return escapeHtml(cleaned || 'Media message');
+  let safe = escapeHtml(text);
+  safe = safe.replace(/#([a-zA-Z0-9_]+)/g, '<span class="hashtag-link" onclick="event.stopPropagation(); filterByTag(\'$1\')">#$1</span>');
+  safe = safe.replace(/@([a-zA-Z0-9_]+)/g, '<span class="mention-link" onclick="event.stopPropagation(); openProfileByUsername(\'$1\')">@$1</span>');
+  return safe;
 }
 
-function showToast(message, type = 'info') {
+function timeAgo(dateInput) {
+  if (!dateInput) return '';
+  const diff = Math.floor((Date.now() - new Date(dateInput).getTime()) / 1000);
+  if (diff < 60) return 'Just now';
+  if (diff < 3600) return `${Math.floor(diff / 60)}m`;
+  if (diff < 86400) return `${Math.floor(diff / 3600)}h`;
+  if (diff < 604800) return `${Math.floor(diff / 86400)}d`;
+  return new Date(dateInput).toLocaleDateString(undefined, { day: 'numeric', month: 'short' });
+}
+
+function formatClock(dateInput) {
+  if (!dateInput) return '';
+  return new Date(dateInput).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+}
+
+function getAvatarHtml(user, size = 40, extraClass = '') {
+  const name = user?.name || user?.username || 'U';
+  const initial = escapeHtml(name.trim().charAt(0).toUpperCase() || 'U');
+  if (user?.profilePic) {
+    return `<img src="${escapeHtml(user.profilePic)}" alt="${escapeHtml(name)}" class="${extraClass}" style="width:${size}px;height:${size}px;border-radius:50%;object-fit:cover;flex-shrink:0;">`;
+  }
+  const fontSize = Math.max(12, Math.round(size * 0.42));
+  return `<div class="default-avatar ${extraClass}" style="width:${size}px;height:${size}px;font-size:${fontSize}px;">${initial}</div>`;
+}
+
+function showLoading() {
+  document.getElementById('loading')?.classList.remove('hidden');
+}
+
+function hideLoading() {
+  document.getElementById('loading')?.classList.add('hidden');
+}
+
+function showToast(message, type = 'info', onClick = null) {
   const container = document.getElementById('toast-container');
   if (!container) return;
-  const toast = document.createElement('div');
-  toast.className = `toast ${type}`;
-  toast.textContent = message;
-  container.appendChild(toast);
+  const el = document.createElement('div');
+  el.className = `toast ${type}`;
+  el.textContent = message;
+  if (typeof onClick === 'function') {
+    el.style.cursor = 'pointer';
+    el.addEventListener('click', () => {
+      onClick();
+      el.remove();
+    });
+  }
+  container.appendChild(el);
   setTimeout(() => {
-    toast.style.opacity = '0';
-    toast.style.transform = 'translateY(-8px)';
-    toast.style.transition = 'all 0.2s ease';
-    setTimeout(() => toast.remove(), 220);
-  }, 2600);
+    el.style.opacity = '0';
+    el.style.transform = 'translateY(-10px)';
+    el.style.transition = 'all 0.2s ease';
+    setTimeout(() => el.remove(), 220);
+  }, 3400);
 }
 
-async function apiRequest(endpoint, options = {}) {
-  const token = getToken();
-  const headers = { 'Content-Type': 'application/json', ...options.headers };
-  if (token) headers['Authorization'] = `Bearer ${token}`;
+function showPopup(title, message, showCancel = false) {
+  return new Promise((resolve) => {
+    const modal = document.getElementById('popup-modal');
+    const titleEl = document.getElementById('popup-title');
+    const msgEl = document.getElementById('popup-message');
+    const confirmBtn = document.getElementById('popup-confirm');
+    const cancelBtn = document.getElementById('popup-cancel');
+    const closeBtn = modal.querySelector('.close-popup');
 
-  const res = await fetch(`${API_BASE}${endpoint}`, { ...options, headers });
-  const contentType = res.headers.get('content-type') || '';
-  let data = {};
-  if (contentType.includes('application/json')) {
-    data = await res.json().catch(() => ({}));
-  } else {
-    const text = await res.text().catch(() => '');
-    data = { error: text || `Server error (${res.status})` };
-  }
+    titleEl.textContent = title || 'Notification';
+    msgEl.textContent = message || '';
+    cancelBtn.classList.toggle('hidden', !showCancel);
+    modal.classList.add('active');
 
-  if (!res.ok) {
-    const err = new Error(data.error || `Request failed (${res.status})`);
-    err.status = res.status;
-    throw err;
-  }
-  return data;
+    const cleanup = (result) => {
+      modal.classList.remove('active');
+      confirmBtn.onclick = null;
+      cancelBtn.onclick = null;
+      closeBtn.onclick = null;
+      resolve(result);
+    };
+
+    confirmBtn.onclick = () => cleanup(true);
+    cancelBtn.onclick = () => cleanup(false);
+    closeBtn.onclick = () => cleanup(false);
+  });
 }
 
-// Client-side Canvas Image Compression (max 5MB input, compressed JPEG output)
-function compressImageFile(file, maxDim = 1080, quality = 0.8) {
+function compressImageFile(file, maxWidth = 1200, quality = 0.82) {
   return new Promise((resolve, reject) => {
-    if (!file) return reject(new Error('No file selected'));
-    const maxBytes = 5 * 1024 * 1024; // 5MB
-    if (file.size > maxBytes) {
-      return reject(new Error('Image is larger than 5MB. Please pick a smaller image.'));
+    if (!file) return reject(new Error('No file'));
+    if (file.size > 12 * 1024 * 1024) {
+      return reject(new Error('Image is too large (max 12MB)'));
     }
     const reader = new FileReader();
     reader.onerror = () => reject(new Error('Failed to read image'));
@@ -147,14 +183,9 @@ function compressImageFile(file, maxDim = 1080, quality = 0.8) {
       img.onerror = () => resolve(e.target.result);
       img.onload = () => {
         let { width, height } = img;
-        if (width > maxDim || height > maxDim) {
-          if (width > height) {
-            height = Math.round((height * maxDim) / width);
-            width = maxDim;
-          } else {
-            width = Math.round((width * maxDim) / height);
-            height = maxDim;
-          }
+        if (width > maxWidth) {
+          height = Math.round((height * maxWidth) / width);
+          width = maxWidth;
         }
         const canvas = document.createElement('canvas');
         canvas.width = width;
@@ -169,418 +200,623 @@ function compressImageFile(file, maxDim = 1080, quality = 0.8) {
   });
 }
 
-function debounce(fn, delay) {
-  let timer;
-  return (...args) => { clearTimeout(timer); timer = setTimeout(() => fn(...args), delay); };
-}
-
-function formatTime(dateString) {
-  if (!dateString) return '';
-  const date = new Date(dateString);
-  const now = new Date();
-  const diffMs = now - date;
-  const diffMins = Math.floor(diffMs / 60000);
-  const diffHours = Math.floor(diffMs / 3600000);
-  const diffDays = Math.floor(diffMs / 86400000);
-  if (diffMins < 1) return 'Just now';
-  if (diffMins < 60) return `${diffMins}m ago`;
-  if (diffHours < 24) return `${diffHours}h ago`;
-  if (diffDays < 7) return `${diffDays}d ago`;
-  return date.toLocaleDateString();
-}
-
-function formatExactTime(dateString) {
-  const date = new Date(dateString);
-  return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-}
-
-function formatDateHeader(dateString) {
-  const date = new Date(dateString);
-  const today = new Date();
-  const yesterday = new Date(today);
-  yesterday.setDate(yesterday.getDate() - 1);
-  if (date.toDateString() === today.toDateString()) return 'Today';
-  if (date.toDateString() === yesterday.toDateString()) return 'Yesterday';
-  return date.toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' });
-}
-
-function updateOnlineStatus(userId, isUserOnline) {
-  document.querySelectorAll(`[data-online-id="${userId}"]`).forEach(dot => {
-    dot.style.display = isUserOnline ? 'block' : 'none';
-  });
-}
-
-function isOnline(userId) {
-  return onlineUserIds.has(userId ? userId.toString() : '');
-}
-
-function renderSkeletonCards(count = 3) {
-  return Array.from({ length: count }, () => `
-    <div class="skeleton-card">
-      <div class="skeleton-row">
-        <div class="skeleton-circle"></div>
-        <div style="flex:1;">
-          <div class="skeleton-line" style="width:45%;"></div>
-          <div class="skeleton-line" style="width:28%; height:9px;"></div>
-        </div>
-      </div>
-      <div class="skeleton-line" style="width:92%;"></div>
-      <div class="skeleton-line" style="width:70%;"></div>
-    </div>
-  `).join('');
-}
-
-// ==================== Custom Popup (for confirmations & important dialogs) ====================
-function showPopup(message, type = 'info', callback = null) {
-  const modal = document.getElementById('popup-modal');
-  const titleEl = document.getElementById('popup-title');
-  const msgEl = document.getElementById('popup-message');
-  const confirmBtn = document.getElementById('popup-confirm');
-  const cancelBtn = document.getElementById('popup-cancel');
-
-  msgEl.textContent = message;
-
-  if (type === 'success') titleEl.textContent = 'Success';
-  else if (type === 'error') titleEl.textContent = 'Error';
-  else if (type === 'warning') titleEl.textContent = 'Warning';
-  else if (type === 'confirm') titleEl.textContent = 'Confirm';
-  else titleEl.textContent = 'Notice';
-
-  if (type === 'confirm') {
-    cancelBtn.classList.remove('hidden');
-    confirmBtn.textContent = 'Yes';
-  } else {
-    cancelBtn.classList.add('hidden');
-    confirmBtn.textContent = 'OK';
+async function apiFetch(url, options = {}) {
+  const headers = { ...(options.headers || {}) };
+  if (!(options.body instanceof FormData) && !headers['Content-Type'] && options.body) {
+    headers['Content-Type'] = 'application/json';
   }
+  if (token) {
+    headers['Authorization'] = `Bearer ${token}`;
+  }
+  const res = await fetch(url, { ...options, headers });
+  let data = null;
+  try {
+    data = await res.json();
+  } catch {
+    data = {};
+  }
+  if (res.status === 401 && token && !url.includes('/api/auth/login') && !url.includes('/api/auth/ai-test')) {
+    logout(true);
+    throw new Error(data.error || 'Session expired. Please login again.');
+  }
+  if (!res.ok) {
+    throw new Error(data.error || `Request failed (${res.status})`);
+  }
+  return data;
+}
 
+// ========== Theme Switcher ==========
+function applyTheme(theme) {
+  const valid = THEMES.includes(theme) ? theme : 'dark';
+  document.body.classList.remove('theme-light', 'theme-midnight');
+  if (valid === 'light') document.body.classList.add('theme-light');
+  if (valid === 'midnight') document.body.classList.add('theme-midnight');
+  localStorage.setItem('swarg_theme', valid);
+  const label = document.getElementById('theme-label');
+  if (label) label.textContent = THEME_LABELS[valid];
+}
+
+function cycleTheme() {
+  const current = localStorage.getItem('swarg_theme') || 'dark';
+  const next = THEMES[(THEMES.indexOf(current) + 1) % THEMES.length];
+  applyTheme(next);
+  showToast(`Theme switched to ${THEME_LABELS[next]}`, 'success');
+}
+
+// ========== About & Legal Modals ==========
+function showAbout() {
+  document.getElementById('about-modal')?.classList.add('active');
+}
+
+function showLegalModal(type) {
+  const modal = document.getElementById('legal-modal');
+  const titleEl = document.getElementById('legal-modal-title');
+  const bodyEl = document.getElementById('legal-modal-body');
+  if (!modal) return;
+  if (type === 'terms') {
+    titleEl.textContent = 'Terms of Service';
+    bodyEl.innerHTML = `
+      <p><strong>1. Community Conduct:</strong> Be respectful. Spam, harassment, impersonation, or harmful content may result in account removal.</p>
+      <p><strong>2. Virtual Swarg SSN:</strong> Your Swarg Social Number is a fun in-app identifier generated automatically and is not a real phone number.</p>
+      <p><strong>3. Account Control:</strong> You can update your privacy or permanently delete your account anytime from Edit Profile.</p>
+    `;
+  } else {
+    titleEl.textContent = 'Privacy Policy';
+    bodyEl.innerHTML = `
+      <p><strong>1. Data Stored:</strong> We store your profile details, posts, stories, and messages securely to power your Swarg Social experience.</p>
+      <p><strong>2. Private Account Option:</strong> Enable Private Account in Edit Profile so only followers can view your posts.</p>
+      <p><strong>3. Deletion:</strong> Deleting your account permanently removes your posts, stories, messages, and profile data.</p>
+    `;
+  }
   modal.classList.add('active');
-
-  confirmBtn.onclick = () => {
-    modal.classList.remove('active');
-    if (callback) callback(true);
-  };
-
-  cancelBtn.onclick = () => {
-    modal.classList.remove('active');
-    if (callback) callback(false);
-  };
-
-  document.querySelector('.close-popup').onclick = () => {
-    modal.classList.remove('active');
-    if (callback) callback(false);
-  };
 }
 
-// ==================== Unsaved Changes Warning ====================
-window.addEventListener('beforeunload', (e) => {
-  if (unsavedChanges) {
-    e.preventDefault();
-    e.returnValue = '';
+// ========== Badge Counters ==========
+function updateBadgeEl(id, count) {
+  const el = document.getElementById(id);
+  if (!el) return;
+  const n = Math.max(0, parseInt(count, 10) || 0);
+  if (n > 0) {
+    el.textContent = n > 99 ? '99+' : String(n);
+    el.classList.remove('hidden');
+  } else {
+    el.textContent = '0';
+    el.classList.add('hidden');
   }
-});
+}
 
-// ==================== Back Button Handling ====================
-window.addEventListener('popstate', () => {
-  if (historyStack.length > 1) {
-    historyStack.pop();
-    const prevState = historyStack[historyStack.length - 1];
-    if (prevState.view === 'chat' && prevState.chatId) {
-      openChat(prevState.userId, prevState.chatId, false);
-    } else if (prevState.view === 'group' && prevState.groupId) {
-      openGroup(prevState.groupId, false);
+async function refreshUnreadBadges() {
+  if (!token) return;
+  try {
+    const [notifData, chatsData] = await Promise.all([
+      apiFetch('/api/notifications/unread-count').catch(() => ({ count: 0 })),
+      apiFetch('/api/chats').catch(() => [])
+    ]);
+    unreadNotifCount = notifData?.count || 0;
+    updateBadgeEl('notif-badge', unreadNotifCount);
+    unreadChatCount = Array.isArray(chatsData)
+      ? chatsData.reduce((sum, c) => sum + (c.unreadCount || 0), 0)
+      : 0;
+    updateBadgeEl('chat-badge', unreadChatCount);
+  } catch {
+    // ignore transient errors
+  }
+}
+
+// ========== Socket.io ==========
+function connectSocket() {
+  if (!token || typeof io === 'undefined') return;
+  if (socket) {
+    socket.disconnect();
+    socket = null;
+  }
+  socket = io({ auth: { token } });
+
+  socket.on('user online', ({ userId }) => {
+    if (userId) onlineUserIds.add(String(userId));
+    refreshActiveChatStatus();
+  });
+
+  socket.on('user offline', ({ userId }) => {
+    if (userId) onlineUserIds.delete(String(userId));
+    refreshActiveChatStatus();
+  });
+
+  socket.on('new notification', ({ notification }) => {
+    unreadNotifCount += 1;
+    updateBadgeEl('notif-badge', unreadNotifCount);
+    const msg = notification?.message || 'You have a new notification';
+    if (currentView === 'notifications') {
+      loadNotifications(false);
     } else {
-      loadView(prevState.view, prevState.param, false);
-    }
-  }
-});
-
-function pushHistory(view, param, chatId, groupId) {
-  const state = { view, param, chatId, groupId };
-  historyStack.push(state);
-  history.pushState(state, '');
-}
-
-// ==================== Initialization ====================
-document.addEventListener('DOMContentLoaded', async () => {
-  loadingEl = document.getElementById('loading');
-  authContainer = document.getElementById('auth-container');
-  mainContainer = document.getElementById('main-container');
-  contentArea = document.getElementById('content-area');
-  bottomNavItems = document.querySelectorAll('.nav-item');
-  fabCreate = document.getElementById('fab-create');
-
-  // Password show/hide toggles
-  document.addEventListener('click', (e) => {
-    const toggleBtn = e.target.closest('.toggle-password');
-    if (!toggleBtn) return;
-    const input = document.getElementById(toggleBtn.dataset.target);
-    if (!input) return;
-    const isPass = input.type === 'password';
-    input.type = isPass ? 'text' : 'password';
-    const icon = toggleBtn.querySelector('i');
-    if (icon) {
-      icon.classList.toggle('fa-eye', !isPass);
-      icon.classList.toggle('fa-eye-slash', isPass);
+      showToast(msg, 'info', () => switchView('notifications'));
     }
   });
 
-  // Session restoration on reload — NEVER log out on transient network/5xx errors
-  if (getToken()) {
-    const cachedUser = getCachedUser();
-    if (cachedUser) {
-      currentUser = cachedUser;
-      authContainer.classList.add('hidden');
-      mainContainer.classList.remove('hidden');
-      initApp();
-      // Verify token silently in background
-      apiRequest('/api/auth/me')
-        .then((freshUser) => {
-          currentUser = freshUser;
-          setCachedUser(freshUser);
-        })
-        .catch((err) => {
-          if (err.status === 401) {
-            setToken(null);
-            showAuth();
-            showToast('Session expired. Please log in again.', 'warning');
-          }
-        });
-    } else {
-      try {
-        showLoading();
-        currentUser = await apiRequest('/api/auth/me');
-        setCachedUser(currentUser);
-        authContainer.classList.add('hidden');
-        mainContainer.classList.remove('hidden');
-        initApp();
-      } catch (err) {
-        if (err.status === 401) {
-          setToken(null);
-          showAuth();
-        } else {
-          showAuth();
-          showToast('Server is waking up. Please try again in a moment.', 'warning');
-        }
-      } finally {
-        hideLoading();
+  socket.on('system notification', ({ message, from }) => {
+    unreadNotifCount += 1;
+    updateBadgeEl('notif-badge', unreadNotifCount);
+    showToast(`📢 ${from || 'Swarg Social'}: ${message}`, 'warning', () => switchView('notifications'));
+    if (currentView === 'notifications') loadNotifications(false);
+  });
+
+  socket.on('private message', (msg) => {
+    const isThisChat = activeChat && activeChat.type === 'private' && String(activeChat.id) === String(msg.from);
+    if (isThisChat) {
+      appendMessageToChat({
+        _id: msg._id,
+        sender: { _id: msg.from, name: msg.fromName, profilePic: msg.fromAvatar, verified: msg.fromVerified, ownerBadge: msg.fromOwner },
+        content: msg.content,
+        media: msg.media || [],
+        createdAt: msg.createdAt,
+        readBy: [msg.from, currentUser._id]
+      });
+      hideTypingIndicator();
+      if (msg.chatId) {
+        apiFetch(`/api/chats/${msg.chatId}/messages`).catch(() => {});
       }
+    } else {
+      unreadChatCount += 1;
+      updateBadgeEl('chat-badge', unreadChatCount);
+      showToast(`💬 ${msg.fromName || 'New message'}: ${msg.content || 'Sent an image'}`, 'info', () => {
+        openPrivateChat({
+          _id: msg.from,
+          name: msg.fromName,
+          profilePic: msg.fromAvatar,
+          verified: msg.fromVerified,
+          ownerBadge: msg.fromOwner
+        }, msg.chatId);
+      });
+      if (currentView === 'chats' && !activeChat) loadChatsList();
     }
-  } else {
-    showAuth();
+  });
+
+  socket.on('group message', (msg) => {
+    const isThisGroup = activeChat && activeChat.type === 'group' && String(activeChat.id) === String(msg.groupId);
+    if (isThisGroup) {
+      appendMessageToChat({
+        _id: msg._id,
+        sender: { _id: msg.from, name: msg.fromName, profilePic: msg.fromAvatar, verified: msg.fromVerified, ownerBadge: msg.fromOwner },
+        content: msg.content,
+        media: msg.media || [],
+        createdAt: msg.createdAt
+      });
+      hideTypingIndicator();
+    } else {
+      unreadChatCount += 1;
+      updateBadgeEl('chat-badge', unreadChatCount);
+      showToast(`👥 ${msg.fromName || 'Group'}: ${msg.content || 'Sent an image'}`, 'info', () => switchView('chats'));
+    }
+  });
+
+  socket.on('typing', (data) => {
+    if (!activeChat) return;
+    if (activeChat.type === 'private' && String(data.from) === String(activeChat.id)) {
+      showTypingIndicator(`${activeChat.user?.name || 'User'} is typing...`);
+    } else if (activeChat.type === 'group' && String(data.groupId) === String(activeChat.id) && String(data.from) !== String(currentUser._id)) {
+      showTypingIndicator(`${data.name || 'Someone'} is typing...`);
+    }
+  });
+
+  socket.on('stop typing', (data) => {
+    if (!activeChat) return;
+    if (
+      (activeChat.type === 'private' && String(data.from) === String(activeChat.id)) ||
+      (activeChat.type === 'group' && String(data.groupId) === String(activeChat.id))
+    ) {
+      hideTypingIndicator();
+    }
+  });
+
+  socket.on('message sent', (data) => {
+    const pending = document.querySelector('.message.own[data-pending="true"]');
+    if (pending && data?._id) {
+      pending.dataset.id = data._id;
+      pending.removeAttribute('data-pending');
+    }
+    if (activeChat && activeChat.type === 'private' && data?.chatId && !activeChat.chatId) {
+      activeChat.chatId = data.chatId;
+    }
+  });
+
+  socket.on('message deleted', ({ messageId }) => {
+    const el = document.querySelector(`.message[data-id="${messageId}"]`);
+    if (el) el.remove();
+  });
+
+  socket.on('message read', ({ messageId }) => {
+    const el = document.querySelector(`.message[data-id="${messageId}"] .message-status`);
+    if (el) {
+      el.innerHTML = '✓✓';
+      el.style.color = '#38bdf8';
+    }
+  });
+
+  socket.on('message reaction', ({ messageId, reactions }) => {
+    updateMessageReactionsDom(messageId, reactions);
+  });
+}
+
+// ========== App Boot & Auth ==========
+async function initApp() {
+  applyTheme(localStorage.getItem('swarg_theme') || 'dark');
+  bindStaticListeners();
+
+  // Check for secret AI QA sandbox query (?ai_test=...)
+  const params = new URLSearchParams(window.location.search);
+  const aiTestKey = params.get('ai_test');
+  const joinGroupId = params.get('joinGroup');
+
+  if (aiTestKey) {
+    window.history.replaceState({}, document.title, window.location.pathname);
+    try {
+      showLoading();
+      const res = await fetch('/api/auth/ai-test', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ key: aiTestKey })
+      });
+      const data = await res.json();
+      hideLoading();
+      if (res.ok && data.token && data.user) {
+        token = data.token;
+        localStorage.setItem('token', token);
+        currentUser = data.user;
+        enterMainApp();
+        showToast('AI QA Sandbox active (@ai_tester)', 'success');
+        return;
+      } else {
+        showToast(data.error || 'AI Test access denied', 'error');
+      }
+    } catch {
+      hideLoading();
+    }
   }
 
+  if (token) {
+    try {
+      showLoading();
+      const user = await apiFetch('/api/auth/me');
+      currentUser = user;
+      hideLoading();
+      enterMainApp();
+      if (joinGroupId) {
+        window.history.replaceState({}, document.title, window.location.pathname);
+        showToast('Open Chats → Groups to view your group invite.', 'info');
+      }
+    } catch {
+      hideLoading();
+      showAuthScreen();
+    }
+  } else {
+    showAuthScreen();
+  }
+}
+
+function showAuthScreen() {
+  document.body.classList.remove('chat-fullscreen');
+  document.getElementById('auth-container').classList.remove('hidden');
+  document.getElementById('main-container').classList.add('hidden');
+}
+
+async function enterMainApp() {
+  document.getElementById('auth-container').classList.add('hidden');
+  document.getElementById('main-container').classList.remove('hidden');
+
+  const ownerBtn = document.getElementById('header-owner-btn');
+  const ownerSetting = document.getElementById('settings-owner-panel-item');
+  if (isOwner()) {
+    ownerBtn?.classList.remove('hidden');
+    ownerSetting?.classList.remove('hidden');
+  } else {
+    ownerBtn?.classList.add('hidden');
+    ownerSetting?.classList.add('hidden');
+  }
+
+  connectSocket();
+
+  try {
+    const [onlineRes, bmRes] = await Promise.all([
+      apiFetch('/api/users/online').catch(() => ({ onlineIds: [] })),
+      apiFetch('/api/posts/bookmarks').catch(() => [])
+    ]);
+    onlineUserIds = new Set((onlineRes.onlineIds || []).map(String));
+    bookmarkedPostIds = new Set((bmRes || []).map(p => String(p._id)));
+  } catch {
+    // ignore
+  }
+
+  refreshUnreadBadges();
+  switchView('feed');
+}
+
+function logout(silent = false) {
+  token = null;
+  currentUser = null;
+  activeChat = null;
+  localStorage.removeItem('token');
+  if (socket) {
+    socket.disconnect();
+    socket = null;
+  }
+  document.querySelectorAll('.modal.active').forEach(m => m.classList.remove('active'));
+  showAuthScreen();
+  if (!silent) showToast('Logged out successfully', 'info');
+}
+
+// ========== Static Event Listeners ==========
+function bindStaticListeners() {
   // Auth tabs
   document.querySelectorAll('.tab-btn').forEach(btn => {
     btn.addEventListener('click', () => {
       document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
-      btn.classList.add('active');
-      const tab = btn.dataset.tab;
       document.querySelectorAll('.auth-form').forEach(f => f.classList.remove('active'));
-      document.getElementById(`${tab}-form`).classList.add('active');
-      document.getElementById('ssn-display').classList.add('hidden');
-      document.getElementById('login-message').textContent = '';
-      document.getElementById('register-message').textContent = '';
+      btn.classList.add('active');
+      document.getElementById(`${btn.dataset.tab}-form`)?.classList.add('active');
     });
   });
 
-  // Clear inline auth errors when typing
-  ['login-identifier', 'login-password'].forEach(id => {
-    document.getElementById(id)?.addEventListener('input', () => {
-      document.getElementById('login-message').textContent = '';
+  // Password visibility toggles
+  document.querySelectorAll('.toggle-password').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const input = document.getElementById(btn.dataset.target);
+      if (!input) return;
+      const isPass = input.type === 'password';
+      input.type = isPass ? 'text' : 'password';
+      btn.innerHTML = `<i class="fas fa-eye${isPass ? '-slash' : ''}"></i>`;
     });
   });
-  ['reg-name', 'reg-username', 'reg-password'].forEach(id => {
-    document.getElementById(id)?.addEventListener('input', () => {
-      document.getElementById('register-message').textContent = '';
-    });
-  });
 
-  // Registration DP + cropper with 5MB guard
-  const regDp = document.getElementById('reg-dp');
-  const dpPreview = document.getElementById('dp-preview');
-  const dpPreviewContainer = document.getElementById('dp-preview-container');
-  const cropBtn = document.getElementById('crop-btn');
-  regDp?.addEventListener('change', async (e) => {
-    const file = e.target.files[0];
-    if (!file) return;
-    if (file.size > 5 * 1024 * 1024) {
-      showToast('Please choose an image smaller than 5MB.', 'warning');
-      regDp.value = '';
-      return;
-    }
-    try {
-      const compressed = await compressImageFile(file, 900, 0.82);
-      dpPreview.src = compressed;
-      window.regDpBase64 = compressed;
-      dpPreviewContainer.classList.remove('hidden');
-      if (cropper) cropper.destroy();
-      cropper = new Cropper(dpPreview, { aspectRatio: 1, viewMode: 1 });
-    } catch (err) {
-      showToast(err.message, 'error');
-    }
-  });
-  cropBtn?.addEventListener('click', () => {
-    if (cropper) {
-      const canvas = cropper.getCroppedCanvas({ width: 480, height: 480 });
-      window.regDpBase64 = canvas.toDataURL('image/jpeg', 0.8);
-      showToast('Profile photo cropped!', 'success');
-    }
-  });
-
-  // Register submit
-  document.getElementById('register-form')?.addEventListener('submit', async (e) => {
-    e.preventDefault();
-    const name = document.getElementById('reg-name').value.trim();
-    const username = document.getElementById('reg-username').value.trim();
-    const password = document.getElementById('reg-password').value;
-    const profilePic = window.regDpBase64 || '';
-    const msgEl = document.getElementById('register-message');
-    const submitBtn = document.getElementById('register-submit-btn');
-
-    msgEl.textContent = '';
-    submitBtn.disabled = true;
-    submitBtn.textContent = 'Creating account...';
-    try {
-      const data = await apiRequest('/api/auth/register', {
-        method: 'POST',
-        body: JSON.stringify({ name, username, password, profilePic })
-      });
-      setToken(data.token);
-      currentUser = data.user;
-      setCachedUser(data.user);
-      msgEl.style.color = '#10b981';
-      msgEl.textContent = 'Account created! Logging you in...';
-      document.getElementById('ssn-value').textContent = data.user.ssn;
-      document.getElementById('ssn-display').classList.remove('hidden');
-      showToast('Welcome to Swarg Social!', 'success');
-      setTimeout(() => {
-        authContainer.classList.add('hidden');
-        mainContainer.classList.remove('hidden');
-        initApp();
-      }, 1500);
-    } catch (err) {
-      msgEl.style.color = '#f472b6';
-      msgEl.textContent = err.message;
-    } finally {
-      submitBtn.disabled = false;
-      submitBtn.textContent = 'Register';
-    }
-  });
-
-  // Login submit (clean single inline error — no duplicate popup)
+  // Login form
   document.getElementById('login-form')?.addEventListener('submit', async (e) => {
     e.preventDefault();
     const identifier = document.getElementById('login-identifier').value.trim();
     const password = document.getElementById('login-password').value;
     const msgEl = document.getElementById('login-message');
     const submitBtn = document.getElementById('login-submit-btn');
-
     msgEl.textContent = '';
     submitBtn.disabled = true;
-    submitBtn.textContent = 'Logging in...';
     try {
-      const data = await apiRequest('/api/auth/login', {
+      const res = await fetch('/api/auth/login', {
         method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ identifier, password })
       });
-      setToken(data.token);
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Login failed');
+      token = data.token;
+      localStorage.setItem('token', token);
       currentUser = data.user;
-      setCachedUser(data.user);
-      authContainer.classList.add('hidden');
-      mainContainer.classList.remove('hidden');
-      showToast(`Welcome back, ${data.user.name}!`, 'success');
-      initApp();
+      enterMainApp();
     } catch (err) {
-      msgEl.style.color = '#f472b6';
       msgEl.textContent = err.message;
     } finally {
       submitBtn.disabled = false;
-      submitBtn.textContent = 'Login';
     }
   });
 
-  // One-Click Guest / AI Demo Mode
-  document.getElementById('guest-login-btn')?.addEventListener('click', async () => {
-    const btn = document.getElementById('guest-login-btn');
-    const msgEl = document.getElementById('login-message');
-    msgEl.textContent = '';
-    btn.disabled = true;
-    const prevHtml = btn.innerHTML;
-    btn.innerHTML = '<i class="fas fa-spinner fa-spin"></i> Entering Demo Mode...';
+  // Register DP upload + Cropper
+  document.getElementById('reg-dp')?.addEventListener('change', async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
     try {
-      const data = await apiRequest('/api/auth/guest', { method: 'POST' });
-      setToken(data.token);
-      currentUser = data.user;
-      setCachedUser(data.user);
-      authContainer.classList.add('hidden');
-      mainContainer.classList.remove('hidden');
-      showToast('Entered Guest / AI Demo Mode!', 'success');
-      initApp();
+      const dataUrl = await compressImageFile(file, 700, 0.85);
+      croppedDpData = dataUrl;
+      const preview = document.getElementById('dp-preview');
+      preview.src = dataUrl;
+      document.getElementById('dp-preview-container').classList.remove('hidden');
+      if (cropper) cropper.destroy();
+      if (typeof Cropper !== 'undefined') {
+        cropper = new Cropper(preview, { aspectRatio: 1, viewMode: 1 });
+      }
     } catch (err) {
-      msgEl.style.color = '#f472b6';
+      showToast(err.message, 'error');
+    }
+  });
+
+  document.getElementById('crop-btn')?.addEventListener('click', () => {
+    if (cropper) {
+      const canvas = cropper.getCroppedCanvas({ width: 400, height: 400 });
+      croppedDpData = canvas.toDataURL('image/jpeg', 0.85);
+      document.getElementById('dp-preview').src = croppedDpData;
+      cropper.destroy();
+      cropper = null;
+      showToast('Photo cropped!', 'success');
+    }
+  });
+
+  // Register form
+  document.getElementById('register-form')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const name = document.getElementById('reg-name').value.trim();
+    const username = document.getElementById('reg-username').value.trim();
+    const password = document.getElementById('reg-password').value;
+    const msgEl = document.getElementById('register-message');
+    const submitBtn = document.getElementById('register-submit-btn');
+    msgEl.textContent = '';
+    submitBtn.disabled = true;
+    try {
+      if (cropper) {
+        const canvas = cropper.getCroppedCanvas({ width: 400, height: 400 });
+        croppedDpData = canvas.toDataURL('image/jpeg', 0.85);
+        cropper.destroy();
+        cropper = null;
+      }
+      const res = await fetch('/api/auth/register', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name, username, password, profilePic: croppedDpData || '' })
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Registration failed');
+      token = data.token;
+      localStorage.setItem('token', token);
+      currentUser = data.user;
+      document.getElementById('ssn-value').textContent = data.user.ssn;
+      document.getElementById('ssn-display').classList.remove('hidden');
+      showToast('Account created! Welcome to Swarg Social.', 'success');
+      setTimeout(() => enterMainApp(), 1600);
+    } catch (err) {
       msgEl.textContent = err.message;
     } finally {
-      btn.disabled = false;
-      btn.innerHTML = prevHtml;
+      submitBtn.disabled = false;
     }
   });
 
   document.getElementById('copy-ssn')?.addEventListener('click', () => {
-    navigator.clipboard.writeText(document.getElementById('ssn-value').textContent);
-    showToast('Swarg SSN copied!', 'success');
+    const val = document.getElementById('ssn-value').textContent;
+    if (val) {
+      navigator.clipboard?.writeText(val);
+      showToast('Swarg SSN copied!', 'success');
+    }
   });
 
-  window.logout = () => {
-    setToken(null);
-    invalidateCache();
-    window.location.reload();
-  };
+  // Bottom navigation
+  document.querySelectorAll('.nav-item').forEach(btn => {
+    btn.addEventListener('click', () => switchView(btn.dataset.view));
+  });
 
-  window.showAbout = () => {
-    document.getElementById('settings-modal')?.classList.remove('active');
-    document.getElementById('about-modal').classList.add('active');
-  };
+  // FAB create post
+  document.getElementById('fab-create')?.addEventListener('click', () => {
+    pendingPostMedia = [];
+    document.getElementById('post-content').value = '';
+    document.getElementById('post-media-preview').innerHTML = '';
+    document.getElementById('poll-builder').classList.add('hidden');
+    document.querySelectorAll('.poll-opt-input').forEach(inp => (inp.value = ''));
+    document.getElementById('create-post-modal').classList.add('active');
+  });
 
-  window.showLegalModal = (type) => {
-    document.getElementById('settings-modal')?.classList.remove('active');
-    const titleEl = document.getElementById('legal-modal-title');
-    const bodyEl = document.getElementById('legal-modal-body');
-    if (type === 'terms') {
-      titleEl.textContent = 'Terms of Service';
-      bodyEl.innerHTML = `
-        <p><strong>1. Community Respect:</strong> Be respectful when posting, commenting, and messaging on Swarg Social. Harassment, spam, or illegal content is not permitted.</p>
-        <p><strong>2. Virtual SSNs:</strong> Swarg Social Numbers (<code>+1(212)908-XXXX</code>) are fictional in-app identifiers for connecting with friends and testing features. They are not real phone numbers.</p>
-        <p><strong>3. Guest / Demo Mode:</strong> Guest accounts are shared demo spaces intended for quick exploration and testing. Avoid posting personal or private information in Guest Mode.</p>
+  // Create Post: Attach media & Toggle Poll
+  document.getElementById('attach-media')?.addEventListener('click', () => {
+    document.getElementById('post-media')?.click();
+  });
+
+  document.getElementById('toggle-poll-builder')?.addEventListener('click', () => {
+    document.getElementById('poll-builder')?.classList.toggle('hidden');
+  });
+
+  document.getElementById('post-media')?.addEventListener('change', async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const dataUrl = await compressImageFile(file, 1200, 0.82);
+      pendingPostMedia = [{ url: dataUrl, type: 'image' }];
+      document.getElementById('post-media-preview').innerHTML = `
+        <div style="position:relative; display:inline-block;">
+          <img src="${dataUrl}" style="max-width:100%; max-height:220px; border-radius:14px;">
+          <button type="button" onclick="pendingPostMedia=[]; document.getElementById('post-media-preview').innerHTML='';" style="position:absolute;top:8px;right:8px;background:rgba(0,0,0,0.7);color:#fff;border:none;width:28px;height:28px;border-radius:50%;cursor:pointer;">×</button>
+        </div>
       `;
-    } else {
-      titleEl.textContent = 'Privacy Policy';
-      bodyEl.innerHTML = `
-        <p><strong>1. Data We Store:</strong> Swarg Social stores only the profile details, posts, comments, and messages you choose to submit.</p>
-        <p><strong>2. Passwords & Sessions:</strong> Passwords are encrypted with bcrypt. Login sessions use secure tokens stored locally in your browser so you stay signed in across reloads.</p>
-        <p><strong>3. Control Over Your Data:</strong> You can edit your profile, delete individual posts or comments, or permanently delete your account anytime from Edit Profile.</p>
-      `;
+    } catch (err) {
+      showToast(err.message, 'error');
     }
-    document.getElementById('legal-modal').classList.add('active');
-  };
+    e.target.value = '';
+  });
 
-  window.openCreateGroup = () => {
-    document.getElementById('new-chat-modal').classList.remove('active');
-    document.getElementById('create-group-modal').classList.add('active');
-  };
+  document.getElementById('submit-post')?.addEventListener('click', submitNewPost);
+  document.getElementById('save-edit-post')?.addEventListener('click', saveEditedPost);
+  document.getElementById('submit-comment')?.addEventListener('click', submitComment);
+  document.getElementById('comment-input')?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      submitComment();
+    }
+  });
 
-  window.openAddContact = () => {
-    document.getElementById('new-chat-modal').classList.remove('active');
-    document.getElementById('add-contact-modal').classList.add('active');
-  };
+  // Edit Profile controls
+  document.getElementById('change-pic-btn')?.addEventListener('click', () => {
+    document.getElementById('edit-dp')?.click();
+  });
+  document.getElementById('edit-dp')?.addEventListener('change', async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      pendingEditDp = await compressImageFile(file, 500, 0.85);
+      document.getElementById('edit-profile-pic').src = pendingEditDp;
+    } catch (err) {
+      showToast(err.message, 'error');
+    }
+    e.target.value = '';
+  });
 
+  document.getElementById('change-cover-btn')?.addEventListener('click', () => {
+    document.getElementById('edit-cover')?.click();
+  });
+  document.getElementById('edit-cover')?.addEventListener('change', async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      pendingEditCover = await compressImageFile(file, 1200, 0.82);
+      document.getElementById('edit-cover-preview').innerHTML = `<img src="${pendingEditCover}" style="width:100%;height:70px;object-fit:cover;border-radius:12px;">`;
+    } catch (err) {
+      showToast(err.message, 'error');
+    }
+    e.target.value = '';
+  });
+
+  document.getElementById('save-profile')?.addEventListener('click', saveProfileChanges);
+
+  // Reliable Delete My Account handler (event delegation + direct)
+  document.addEventListener('click', (e) => {
+    if (e.target.closest('#delete-account-btn')) {
+      handleDeleteMyAccount();
+    }
+  });
+
+  // Add Contact
+  document.getElementById('save-contact')?.addEventListener('click', saveNewContact);
+
+  // Create Group
+  document.getElementById('group-dp-create')?.addEventListener('change', async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      pendingGroupCreateDp = await compressImageFile(file, 500, 0.85);
+      document.getElementById('group-dp-create-preview').innerHTML = `<img src="${pendingGroupCreateDp}" style="width:52px;height:52px;border-radius:50%;object-fit:cover;margin-top:6px;">`;
+    } catch (err) {
+      showToast(err.message, 'error');
+    }
+  });
+
+  document.getElementById('member-search')?.addEventListener('input', (e) => {
+    clearTimeout(memberSearchDebounce);
+    const q = e.target.value.trim();
+    memberSearchDebounce = setTimeout(() => searchMembersForGroup(q), 260);
+  });
+
+  document.getElementById('create-group-btn')?.addEventListener('click', createNewGroup);
+
+  // Group Settings
+  document.getElementById('group-dp')?.addEventListener('change', async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      pendingGroupEditDp = await compressImageFile(file, 500, 0.85);
+      document.getElementById('group-dp-preview').innerHTML = `<img src="${pendingGroupEditDp}" style="width:52px;height:52px;border-radius:50%;object-fit:cover;margin-top:6px;">`;
+    } catch (err) {
+      showToast(err.message, 'error');
+    }
+  });
+  document.getElementById('update-group')?.addEventListener('click', updateGroupSettings);
+  document.getElementById('generate-invite')?.addEventListener('click', generateGroupInvite);
+  document.getElementById('copy-invite')?.addEventListener('click', () => {
+    const link = document.getElementById('invite-link')?.value;
+    if (link) {
+      navigator.clipboard?.writeText(link);
+      showToast('Invite link copied!', 'success');
+    }
+  });
+
+  // Story actions
+  document.getElementById('like-story')?.addEventListener('click', likeCurrentStory);
+  document.getElementById('delete-story')?.addEventListener('click', deleteCurrentStory);
+
+  // Modal close buttons & backdrop click
   document.querySelectorAll('.close-modal').forEach(btn => {
     btn.addEventListener('click', () => {
       btn.closest('.modal')?.classList.remove('active');
     });
   });
-
-  // Close modal when clicking backdrop
   document.querySelectorAll('.modal').forEach(modal => {
     modal.addEventListener('click', (e) => {
       if (e.target === modal && modal.id !== 'popup-modal') {
@@ -588,472 +824,283 @@ document.addEventListener('DOMContentLoaded', async () => {
       }
     });
   });
+}
 
-  document.addEventListener('click', (e) => {
-    if (e.target.id === 'delete-account-btn') {
-      deleteAccount();
-    }
+// ========== View Switcher ==========
+function switchView(view) {
+  if (activeChat) closeActiveChat(true);
+  currentView = view;
+  document.querySelectorAll('.nav-item').forEach(btn => {
+    btn.classList.toggle('active', btn.dataset.view === view);
   });
+  const fab = document.getElementById('fab-create');
+  if (fab) {
+    fab.classList.toggle('hidden', view === 'chats' || view === 'notifications');
+  }
+  if (view === 'feed') loadFeed(true);
+  else if (view === 'search') loadSearchView();
+  else if (view === 'notifications') loadNotifications(true);
+  else if (view === 'chats') loadChatsView();
+  else if (view === 'profile') loadProfile(currentUser._id);
+}
 
-  // Edit profile modal save
-  document.getElementById('save-profile')?.addEventListener('click', saveProfile);
-  document.getElementById('change-pic-btn')?.addEventListener('click', () => {
-    document.getElementById('edit-dp').click();
-  });
-  document.getElementById('edit-dp')?.addEventListener('change', handleEditDp);
+function renderSkeletons(count = 3) {
+  let html = '';
+  for (let i = 0; i < count; i++) {
+    html += `
+      <div class="skeleton-card">
+        <div class="skeleton-row">
+          <div class="skeleton-circle"></div>
+          <div style="flex:1;">
+            <div class="skeleton-line" style="width:45%;"></div>
+            <div class="skeleton-line" style="width:28%;"></div>
+          </div>
+        </div>
+        <div class="skeleton-line" style="width:92%;"></div>
+        <div class="skeleton-line" style="width:74%;"></div>
+      </div>
+    `;
+  }
+  return html;
+}
 
-  // Edit Post modal save
-  document.getElementById('save-edit-post')?.addEventListener('click', saveEditedPost);
+// ========== FEED, STORIES, POLLS & MULTI-REACTIONS ==========
+function filterByTag(tag) {
+  activeTagFilter = tag;
+  switchView('feed');
+}
 
-  // Group settings
-  document.getElementById('generate-invite')?.addEventListener('click', generateInviteLink);
-  document.getElementById('update-group')?.addEventListener('click', updateGroup);
-  document.getElementById('copy-invite')?.addEventListener('click', copyInviteLink);
+function clearTagFilter() {
+  activeTagFilter = '';
+  loadFeed(true);
+}
 
-  // FAB click
-  fabCreate?.addEventListener('click', () => {
-    document.getElementById('create-post-modal').classList.add('active');
-    setTimeout(() => document.getElementById('post-content')?.focus(), 100);
-  });
+async function loadFeed(reset = true) {
+  const area = document.getElementById('content-area');
+  if (reset) {
+    feedPage = 1;
+    feedHasMore = true;
+    area.innerHTML = `<div id="stories-container"></div><div id="tag-filter-container"></div><div id="posts-container">${renderSkeletons(3)}</div><div id="load-more-container"></div>`;
+  }
 
-  // Create post modal
-  document.getElementById('attach-media')?.addEventListener('click', () => {
-    document.getElementById('post-media').click();
-  });
-  document.getElementById('post-media')?.addEventListener('change', async (e) => {
-    const file = e.target.files[0];
-    if (!file) return;
-    try {
-      const compressed = await compressImageFile(file, 1200, 0.8);
-      document.getElementById('post-media-preview').innerHTML = `<img src="${compressed}" style="max-width:140px; border-radius:12px;">`;
-      window.postMediaBase64 = compressed;
-      unsavedChanges = true;
-    } catch (err) {
-      showToast(err.message, 'warning');
-    }
-  });
+  try {
+    const query = `/api/posts/feed?page=${feedPage}&limit=10${activeTagFilter ? `&tag=${encodeURIComponent(activeTagFilter)}` : ''}`;
+    const [stories, posts] = await Promise.all([
+      reset ? apiFetch('/api/stories/feed').catch(() => []) : Promise.resolve(null),
+      apiFetch(query)
+    ]);
 
-  document.getElementById('submit-post')?.addEventListener('click', async () => {
-    const content = document.getElementById('post-content').value.trim();
-    const mediaBase64 = window.postMediaBase64;
-    if (!content && !mediaBase64) return showToast('Write something or attach an image first.', 'warning');
-    const media = mediaBase64 ? [{ url: mediaBase64, type: 'image' }] : [];
-    const btn = document.getElementById('submit-post');
-    const originalText = btn.textContent;
-    btn.textContent = 'Posting...';
-    btn.disabled = true;
-    try {
-      await apiRequest('/api/posts', { method: 'POST', body: JSON.stringify({ content, media }) });
-      document.getElementById('post-content').value = '';
-      document.getElementById('post-media-preview').innerHTML = '';
-      delete window.postMediaBase64;
-      unsavedChanges = false;
-      invalidateCache(['feed']);
-      showToast('Post published!', 'success');
-      document.getElementById('create-post-modal').classList.remove('active');
-      loadView('feed');
-    } catch (err) {
-      showToast(err.message, 'error');
-    } finally {
-      btn.textContent = originalText;
-      btn.disabled = false;
-    }
-  });
-
-  // Group creation: member search
-  document.getElementById('member-search')?.addEventListener('input', debounce(searchMembers, 300));
-  window.selectedMembers = [];
-  window.selectedMemberNames = {};
-
-  document.getElementById('group-dp-create')?.addEventListener('change', async (e) => {
-    const file = e.target.files[0];
-    if (!file) return;
-    try {
-      const compressed = await compressImageFile(file, 600, 0.8);
-      window.groupDpBase64 = compressed;
-      document.getElementById('group-dp-create-preview').innerHTML = `<img src="${compressed}" style="max-width:90px; border-radius:12px; margin-top:8px;">`;
-    } catch (err) {
-      showToast(err.message, 'warning');
-    }
-  });
-
-  document.getElementById('create-group-btn')?.addEventListener('click', async () => {
-    const name = document.getElementById('group-name').value.trim();
-    const dpBase64 = window.groupDpBase64;
-    const members = window.selectedMembers || [];
-    if (!name) return showToast('Enter a group name', 'warning');
-    try {
-      await apiRequest('/api/groups', {
-        method: 'POST',
-        body: JSON.stringify({ name, dp: dpBase64, members })
-      });
-      document.getElementById('create-group-modal').classList.remove('active');
-      document.getElementById('group-name').value = '';
-      document.getElementById('group-dp-create-preview').innerHTML = '';
-      window.groupDpBase64 = null;
-      window.selectedMembers = [];
-      window.selectedMemberNames = {};
-      updateSelectedMembers();
-      invalidateCache(['chats']);
-      showToast('Group created!', 'success');
-      loadView('chats');
-    } catch (err) {
-      showToast(err.message, 'error');
-    }
-  });
-
-  document.getElementById('save-contact')?.addEventListener('click', async () => {
-    const identifier = document.getElementById('contact-identifier').value.trim();
-    const nickname = document.getElementById('contact-nickname').value.trim();
-    if (!identifier) return showToast('Enter username or SSN', 'warning');
-    try {
-      await apiRequest('/api/contacts', {
-        method: 'POST',
-        body: JSON.stringify({ identifier, nickname })
-      });
-      document.getElementById('add-contact-modal').classList.remove('active');
-      document.getElementById('contact-identifier').value = '';
-      document.getElementById('contact-nickname').value = '';
-      showToast('Contact added!', 'success');
-      if (document.getElementById('chats-view')?.classList.contains('active')) {
-        loadView('chats');
+    if (reset) {
+      renderStoriesRow(stories || []);
+      const tagBox = document.getElementById('tag-filter-container');
+      if (tagBox) {
+        tagBox.innerHTML = activeTagFilter
+          ? `<div class="active-tag-banner"><span>Showing posts tagged <strong>#${escapeHtml(activeTagFilter)}</strong></span><button class="btn-secondary" style="padding:4px 12px;font-size:0.78rem;" onclick="clearTagFilter()">Clear</button></div>`
+          : '';
       }
-    } catch (err) {
-      showToast(err.message, 'error');
+      document.getElementById('posts-container').innerHTML = '';
     }
-  });
-});
 
-function showAuth() {
-  authContainer.classList.remove('hidden');
-  mainContainer.classList.add('hidden');
-}
-
-let appInitialized = false;
-function initApp() {
-  if (appInitialized) {
-    loadView('feed');
-    return;
-  }
-  appInitialized = true;
-
-  socket = io({ auth: { token: getToken() } });
-  socket.on('connect', () => console.log('Socket connected'));
-  socket.on('connect_error', (err) => console.warn('Socket reconnect:', err.message));
-  socket.on('private message', handleIncomingPrivateMessage);
-  socket.on('group message', handleIncomingGroupMessage);
-  socket.on('message deleted', handleMessageDeleted);
-  socket.on('message read', handleMessageRead);
-  socket.on('new notification', handleNewNotification);
-  socket.on('user online', (data) => {
-    onlineUserIds.add(data.userId);
-    updateOnlineStatus(data.userId, true);
-  });
-  socket.on('user offline', (data) => {
-    onlineUserIds.delete(data.userId);
-    updateOnlineStatus(data.userId, false);
-  });
-  socket.on('message reaction', (data) => {
-    const msgEl = document.querySelector(`.message[data-message-id="${data.messageId}"]`);
-    if (msgEl) {
-      let rd = msgEl.querySelector('.msg-reactions');
-      if (!rd) { rd = document.createElement('div'); rd.className = 'msg-reactions'; msgEl.appendChild(rd); }
-      const grouped = {};
-      data.reactions.forEach(r => { grouped[r.emoji] = (grouped[r.emoji] || 0) + 1; });
-      rd.innerHTML = Object.entries(grouped).map(([e, c]) => `<span class="reaction-pill">${e} ${c}</span>`).join('');
+    const postsContainer = document.getElementById('posts-container');
+    if (reset && (!posts || !posts.length)) {
+      postsContainer.innerHTML = `<div class="empty-state"><i class="fas fa-feather-alt" style="font-size:2rem;margin-bottom:10px;display:block;opacity:0.6;"></i>${activeTagFilter ? `No posts found for #${escapeHtml(activeTagFilter)}` : 'No posts yet. Tap + to share the first post!'}</div>`;
+    } else if (posts && posts.length) {
+      posts.forEach(post => {
+        postsContainer.insertAdjacentHTML('beforeend', renderPostCard(post));
+      });
     }
-  });
-  socket.on('system notification', (data) => {
-    showToast(`${data.from}: ${data.message}`, 'info');
-  });
 
-  // Load bookmarks & online users (non-blocking)
-  apiRequest('/api/posts/bookmarks').then(posts => {
-    userBookmarks = new Set(posts.map(p => p._id));
-  }).catch(() => {});
-  apiRequest('/api/users/online').then(d => {
-    (d.onlineIds || []).forEach(id => onlineUserIds.add(id));
-  }).catch(() => {});
-
-  bottomNavItems.forEach(item => {
-    item.addEventListener('click', () => {
-      bottomNavItems.forEach(i => i.classList.remove('active'));
-      item.classList.add('active');
-      const view = item.dataset.view;
-      loadView(view);
-      if (view === 'feed') fabCreate.classList.remove('hidden');
-      else fabCreate.classList.add('hidden');
-    });
-  });
-
-  loadView('feed');
-  pushHistory('feed');
-}
-
-async function loadView(view, param, addToHistory = true) {
-  unsavedChanges = false;
-  document.body.classList.remove('chat-fullscreen');
-  window.scrollTo({ top: 0, behavior: 'instant' });
-
-  // Sync active nav highlight
-  bottomNavItems?.forEach(i => {
-    i.classList.toggle('active', i.dataset.view === view);
-  });
-
-  if (view === 'feed') {
-    fabCreate.classList.remove('hidden');
-    await renderFeed();
-  } else if (view === 'search') {
-    fabCreate.classList.add('hidden');
-    await renderSearch();
-  } else if (view === 'notifications') {
-    fabCreate.classList.add('hidden');
-    await renderNotifications();
-  } else if (view === 'chats') {
-    fabCreate.classList.add('hidden');
-    await renderChats();
-  } else if (view === 'profile') {
-    fabCreate.classList.add('hidden');
-    await renderProfile(param || currentUser._id);
-  } else if (view === 'group-info') {
-    fabCreate.classList.add('hidden');
-    await renderGroupInfo(param);
+    feedHasMore = posts && posts.length >= 10;
+    const moreWrap = document.getElementById('load-more-container');
+    if (moreWrap) {
+      moreWrap.innerHTML = feedHasMore
+        ? `<div class="load-more-wrap"><button class="btn-secondary" onclick="loadMoreFeed()">Load More Posts</button></div>`
+        : '';
+    }
+  } catch (err) {
+    if (reset) {
+      document.getElementById('posts-container').innerHTML = `<div class="empty-state">Failed to load feed: ${escapeHtml(err.message)}</div>`;
+    }
   }
-  if (addToHistory) pushHistory(view, param);
 }
 
-// ==================== Feed ====================
-async function renderFeed() {
-  feedPage = 1;
-  feedHasMore = true;
-  contentArea.innerHTML = `
-    <div class="view active" id="feed-view">
-      <div class="story-row" id="story-row"></div>
-      <div id="feed-posts">${renderSkeletonCards(3)}</div>
-      <div class="load-more-wrap" id="feed-load-more-wrap"></div>
-    </div>
+async function loadMoreFeed() {
+  feedPage += 1;
+  await loadFeed(false);
+}
+
+function renderStoriesRow(stories) {
+  const container = document.getElementById('stories-container');
+  if (!container) return;
+  let html = `
+    <div class="story-row">
+      <div class="story-item add-story" onclick="triggerStoryUpload()">
+        <div class="story-avatar"><i class="fas fa-plus"></i></div>
+        <span class="story-name">Your Story</span>
+      </div>
+      <input type="file" id="story-file-input" accept="image/*" hidden onchange="handleStoryFileSelected(event)">
   `;
+  stories.forEach(s => {
+    const safeUser = escapeHtml(s.user?.name || 'User');
+    const storyJson = encodeURIComponent(JSON.stringify(s));
+    html += `
+      <div class="story-item" onclick="openStoryViewer('${storyJson}')">
+        <div class="story-avatar">${getAvatarHtml(s.user, 52)}</div>
+        <span class="story-name">${safeUser}</span>
+      </div>
+    `;
+  });
+  html += `</div>`;
+  container.innerHTML = html;
+}
 
-  const now = Date.now();
-  if (viewCache.feed.data && now - viewCache.feed.ts < CACHE_TTL) {
-    renderStoriesUI(viewCache.feed.stories || []);
-    renderFeedPostsUI(viewCache.feed.data, false);
-    // Quiet background refresh
-    Promise.all([
-      apiRequest('/api/stories/feed').catch(() => null),
-      apiRequest('/api/posts/feed?page=1').catch(() => null)
-    ]).then(([storiesData, posts]) => {
-      if (storiesData) {
-        viewCache.feed.stories = storiesData;
-        if (document.getElementById('story-row')) renderStoriesUI(storiesData);
-      }
-      if (posts) {
-        viewCache.feed.data = posts;
-        viewCache.feed.ts = Date.now();
-        if (document.getElementById('feed-posts') && feedPage === 1) renderFeedPostsUI(posts, false);
-      }
-    });
+function triggerStoryUpload() {
+  document.getElementById('story-file-input')?.click();
+}
+
+async function handleStoryFileSelected(e) {
+  const file = e.target.files?.[0];
+  if (!file) return;
+  try {
+    showLoading();
+    const media = await compressImageFile(file, 1080, 0.82);
+    await apiFetch('/api/stories', { method: 'POST', body: JSON.stringify({ media }) });
+    hideLoading();
+    showToast('Story posted!', 'success');
+    loadFeed(true);
+  } catch (err) {
+    hideLoading();
+    showToast(err.message, 'error');
+  }
+}
+
+function openStoryViewer(encodedStory) {
+  try {
+    currentStory = JSON.parse(decodeURIComponent(encodedStory));
+  } catch {
     return;
   }
-
-  await Promise.all([loadStories(), loadFeedPosts(1, false)]);
+  document.getElementById('story-username').innerHTML = `${escapeHtml(currentStory.user?.name || 'User')} ${renderBadges(currentStory.user)}`;
+  document.getElementById('story-image-container').innerHTML = `<img src="${escapeHtml(currentStory.media?.url || '')}" alt="Story">`;
+  document.getElementById('story-likes').textContent = (currentStory.viewers || []).length;
+  const canDelete = String(currentStory.user?._id) === String(currentUser._id) || isOwner();
+  document.getElementById('delete-story').classList.toggle('hidden', !canDelete);
+  document.getElementById('story-viewer-modal').classList.add('active');
 }
 
-async function loadStories() {
+async function likeCurrentStory() {
+  if (!currentStory) return;
   try {
-    const storiesData = await apiRequest('/api/stories/feed');
-    viewCache.feed.stories = storiesData;
-    renderStoriesUI(storiesData);
+    const res = await apiFetch(`/api/stories/${currentStory._id}/like`, { method: 'POST' });
+    currentStory.viewers = res.viewers || [];
+    document.getElementById('story-likes').textContent = currentStory.viewers.length;
   } catch (err) {
-    console.error(err);
+    showToast(err.message, 'error');
   }
 }
 
-function renderStoriesUI(storiesData) {
-  const container = document.getElementById('story-row');
-  if (!container) return;
-  container.innerHTML = `
-    <div class="story-item add-story" id="add-story-btn">
-      <div class="story-avatar">
-        <i class="fas fa-plus"></i>
-      </div>
-      <span class="story-name">Add</span>
-    </div>
-  ` + storiesData.map(s => `
-    <div class="story-item" data-story-id="${s._id}">
-      <div class="story-avatar">
-        ${s.user.profilePic
-          ? `<img src="${s.user.profilePic}" loading="lazy" alt="${escapeHtml(s.user.name)}">`
-          : `<div class="default-avatar" style="width:54px;height:54px;">${escapeHtml(s.user.name.charAt(0).toUpperCase())}</div>`}
-      </div>
-      <span class="story-name">${escapeHtml(s.user.username)}</span>
-    </div>
-  `).join('');
+async function deleteCurrentStory() {
+  if (!currentStory) return;
+  const ok = await showPopup('Delete Story', 'Remove this story permanently?', true);
+  if (!ok) return;
+  try {
+    await apiFetch(`/api/stories/${currentStory._id}`, { method: 'DELETE' });
+    document.getElementById('story-viewer-modal').classList.remove('active');
+    showToast('Story deleted', 'success');
+    loadFeed(true);
+  } catch (err) {
+    showToast(err.message, 'error');
+  }
+}
 
-  document.getElementById('add-story-btn')?.addEventListener('click', () => {
-    const input = document.createElement('input');
-    input.type = 'file';
-    input.accept = 'image/*';
-    input.onchange = async (e) => {
-      const file = e.target.files[0];
-      if (!file) return;
-      try {
-        showLoading();
-        const compressed = await compressImageFile(file, 1080, 0.8);
-        await apiRequest('/api/stories', {
-          method: 'POST',
-          body: JSON.stringify({ media: compressed })
-        });
-        invalidateCache(['feed']);
-        showToast('Story posted!', 'success');
-        loadView('feed');
-      } catch (err) {
-        showToast(err.message, 'error');
-      } finally {
-        hideLoading();
-      }
-    };
-    input.click();
+function renderPollHtml(postId, poll) {
+  if (!poll || !Array.isArray(poll.options) || poll.options.length < 2) return '';
+  const myId = String(currentUser._id);
+  const totalVotes = poll.options.reduce((sum, o) => sum + (o.votes?.length || 0), 0);
+  const hasVoted = poll.options.some(o => (o.votes || []).some(v => String(v) === myId));
+
+  let html = `<div class="poll-card" id="poll-${postId}">`;
+  poll.options.forEach((opt, idx) => {
+    const count = opt.votes?.length || 0;
+    const pct = totalVotes > 0 ? Math.round((count / totalVotes) * 100) : 0;
+    const isMyVote = (opt.votes || []).some(v => String(v) === myId);
+    html += `
+      <button type="button" class="poll-option-btn ${isMyVote ? 'voted' : ''}" onclick="votePoll('${postId}', ${idx})">
+        <div class="poll-bar-fill" style="width:${hasVoted ? pct : 0}%;"></div>
+        <span>${isMyVote ? '✓ ' : ''}${escapeHtml(opt.text)}</span>
+        <span>${hasVoted ? `${pct}%` : ''}</span>
+      </button>
+    `;
+  });
+  html += `<div class="poll-meta">${totalVotes} ${totalVotes === 1 ? 'vote' : 'votes'}</div></div>`;
+  return html;
+}
+
+function renderReactionsBarHtml(postId, reactions = []) {
+  const myId = String(currentUser._id);
+  const myReact = reactions.find(r => String(r.user) === myId)?.emoji || '';
+  const counts = {};
+  reactions.forEach(r => {
+    if (r.emoji) counts[r.emoji] = (counts[r.emoji] || 0) + 1;
   });
 
-  document.querySelectorAll('.story-item[data-story-id]').forEach(item => {
-    item.addEventListener('click', () => {
-      const id = item.dataset.storyId;
-      const story = storiesData.find(s => s._id === id);
-      if (story) showStory(story);
-    });
+  let html = `<div class="post-reactions-bar" id="reactions-${postId}">`;
+  POST_REACTIONS.forEach(emoji => {
+    const count = counts[emoji] || 0;
+    const active = myReact === emoji ? 'active' : '';
+    html += `<button type="button" class="react-chip ${active}" onclick="reactToPost('${postId}', '${emoji}')">${emoji}${count > 0 ? ` <span>${count}</span>` : ''}</button>`;
   });
+  html += `</div>`;
+  return html;
 }
 
-function showStory(story) {
-  const modal = document.getElementById('story-viewer-modal');
-  document.getElementById('story-username').textContent = story.user.username;
-  document.getElementById('story-image-container').innerHTML = `<img src="${story.media.url}" alt="Story">`;
-  document.getElementById('story-likes').textContent = story.viewers.length;
-  const likeBtn = document.getElementById('like-story');
-  const deleteBtn = document.getElementById('delete-story');
-
-  likeBtn.classList.toggle('liked', story.viewers.includes(currentUser._id));
-  likeBtn.onclick = async () => {
-    try {
-      const data = await apiRequest(`/api/stories/${story._id}/like`, { method: 'POST' });
-      document.getElementById('story-likes').textContent = data.viewers.length;
-      likeBtn.classList.toggle('liked');
-    } catch (err) {
-      showToast(err.message, 'error');
-    }
-  };
-
-  deleteBtn.style.display = story.user._id === currentUser._id ? 'inline-flex' : 'none';
-  deleteBtn.onclick = async () => {
-    if (story.user._id !== currentUser._id) return showToast('You can only delete your own stories', 'warning');
-    showPopup('Delete this story?', 'confirm', async (confirmed) => {
-      if (confirmed) {
-        try {
-          await apiRequest(`/api/stories/${story._id}`, { method: 'DELETE' });
-          modal.classList.remove('active');
-          invalidateCache(['feed']);
-          showToast('Story deleted', 'info');
-          loadView('feed');
-        } catch (err) {
-          showToast(err.message, 'error');
-        }
-      }
-    });
-  };
-  modal.classList.add('active');
-}
-
-async function loadFeedPosts(page = 1, append = false) {
-  try {
-    const posts = await apiRequest(`/api/posts/feed?page=${page}`);
-    if (page === 1) {
-      viewCache.feed.data = posts;
-      viewCache.feed.ts = Date.now();
-    }
-    feedHasMore = posts.length >= 10;
-    renderFeedPostsUI(posts, append);
-  } catch (err) {
-    const el = document.getElementById('feed-posts');
-    if (el && !append) el.innerHTML = `<div class="empty-state">Could not load feed. Pull to refresh or tap Feed again.</div>`;
-    console.error(err);
-  }
-}
-
-function renderFeedPostsUI(posts, append = false) {
-  const container = document.getElementById('feed-posts');
-  if (!container) return;
-  if (!append && posts.length === 0) {
-    container.innerHTML = `<div class="empty-state">No posts yet. Tap + to create the first post!</div>`;
-  } else if (append) {
-    container.insertAdjacentHTML('beforeend', posts.map(post => renderPost(post)).join(''));
-  } else {
-    container.innerHTML = posts.map(post => renderPost(post)).join('');
-  }
-  attachPostListeners(container);
-
-  const wrap = document.getElementById('feed-load-more-wrap');
-  if (wrap) {
-    if (feedHasMore && posts.length >= 10) {
-      wrap.innerHTML = `<button type="button" class="btn-secondary" id="load-more-posts-btn">Load More Posts</button>`;
-      document.getElementById('load-more-posts-btn').onclick = async (e) => {
-        const btn = e.currentTarget;
-        btn.disabled = true;
-        btn.textContent = 'Loading...';
-        feedPage += 1;
-        await loadFeedPosts(feedPage, true);
-      };
-    } else {
-      wrap.innerHTML = '';
-    }
-  }
-}
-
-function renderPost(post) {
-  const likesArr = post.likes || [];
-  const commentsArr = post.comments || [];
-  const liked = likesArr.some(id => id.toString() === currentUser._id.toString());
-  const bookmarked = userBookmarks.has(post._id);
-  const isOwn = post.user._id === currentUser._id;
-  const isEdited = post.updatedAt && post.createdAt && (new Date(post.updatedAt) - new Date(post.createdAt) > 2000);
+function renderPostCard(post) {
+  const isOwn = String(post.user?._id) === String(currentUser._id);
+  const canDelete = isOwn || isOwner();
+  const isLiked = (post.likes || []).some(id => String(id) === String(currentUser._id));
+  const isBookmarked = bookmarkedPostIds.has(String(post._id));
+  const isEdited = post.updatedAt && new Date(post.updatedAt).getTime() - new Date(post.createdAt).getTime() > 5000;
+  const mediaHtml = (post.media || []).map(m => `<img src="${escapeHtml(m.url)}" class="post-media" loading="lazy" alt="Post media" onclick="handlePostMediaTap(event, '${post._id}')">`).join('');
 
   return `
-    <div class="post-card" data-post-id="${post._id}">
-      <div class="post-header" onclick="openProfile('${post.user._id}')">
-        ${post.user.profilePic
-          ? `<img src="${post.user.profilePic}" class="post-avatar" loading="lazy" alt="${escapeHtml(post.user.name)}">`
-          : `<div class="default-avatar post-avatar" style="width:40px;height:40px;">${escapeHtml(post.user.name.charAt(0).toUpperCase())}</div>`}
+    <div class="post-card" id="post-${post._id}" data-post-id="${post._id}">
+      <div class="post-header" onclick="loadProfile('${post.user._id}')">
+        ${getAvatarHtml(post.user, 40, 'post-avatar')}
         <div class="post-header-meta">
           <div class="post-user">
             <span>${escapeHtml(post.user.name)}</span>
-            ${post.user.verified ? '<span class="verified-badge" title="Verified">✓</span>' : ''}
-            ${post.user.ownerBadge ? '<span class="owner-badge" title="Owner">👑</span>' : ''}
-            ${!isOwn ? `<button type="button" class="follow-btn-small ${post.user.isFollowing ? 'following' : ''}" data-user-id="${post.user._id}" onclick="event.stopPropagation(); toggleFollowFromPost('${post.user._id}', this)">${post.user.isFollowing ? 'Unfollow' : 'Follow'}</button>` : ''}
+            ${renderBadges(post.user)}
+            ${!isOwn ? `<button type="button" class="follow-btn-small ${post.user.isFollowing ? 'following' : ''}" onclick="event.stopPropagation(); toggleFollowFromPost('${post.user._id}', this)">${post.user.isFollowing ? 'Following' : 'Follow'}</button>` : ''}
           </div>
           <div class="post-time">
-            ${formatTime(post.createdAt)}${isEdited ? '<span class="post-edited-tag">(edited)</span>' : ''}
+            @${escapeHtml(post.user.username)} · ${timeAgo(post.createdAt)}
+            ${isEdited ? '<span class="post-edited-tag">(edited)</span>' : ''}
           </div>
         </div>
-        ${isOwn ? `
-          <div class="post-header-actions" onclick="event.stopPropagation()">
-            <button type="button" class="edit-post-btn" data-post-id="${post._id}" title="Edit post"><i class="fas fa-pen"></i></button>
-            <button type="button" class="delete-post-btn" data-post-id="${post._id}" title="Delete post"><i class="fas fa-trash"></i></button>
-          </div>
-        ` : ''}
+        <div class="post-header-actions" onclick="event.stopPropagation()">
+          ${isOwn ? `<button type="button" class="edit-post-btn" title="Edit Post" onclick="openEditPostModal('${post._id}')"><i class="fas fa-pen"></i></button>` : ''}
+          ${canDelete ? `<button type="button" class="delete-post-btn" title="Delete Post" onclick="deletePost('${post._id}')"><i class="fas fa-trash"></i></button>` : ''}
+        </div>
       </div>
-      <div class="post-content">${escapeHtml(post.content || '')}</div>
-      ${(post.media || []).map(m => m.type === 'image' ? `<img src="${m.url}" class="post-media" loading="lazy" alt="Post image">` : '').join('')}
+
+      ${post.content ? `<div class="post-content" id="post-content-${post._id}">${formatPostText(post.content)}</div>` : ''}
+      ${mediaHtml}
+      ${renderPollHtml(post._id, post.poll)}
+      ${renderReactionsBarHtml(post._id, post.reactions || [])}
+
       <div class="post-actions">
-        <button type="button" class="like-btn ${liked ? 'liked' : ''}" data-post-id="${post._id}">
-          <i class="fas fa-heart"></i> <span class="like-count">${likesArr.length}</span>
+        <button type="button" class="like-btn ${isLiked ? 'liked' : ''}" id="like-btn-${post._id}" onclick="toggleLike('${post._id}')">
+          <i class="${isLiked ? 'fas' : 'far'} fa-heart"></i>
+          <span class="like-count">${(post.likes || []).length}</span>
         </button>
-        <button type="button" class="comment-btn" data-post-id="${post._id}">
-          <i class="fas fa-comment"></i> <span class="comment-count">${commentsArr.length}</span>
+        <button type="button" onclick="openComments('${post._id}')">
+          <i class="far fa-comment"></i>
+          <span class="comment-count" id="comment-count-${post._id}">${(post.comments || []).length}</span>
         </button>
-        <button type="button" class="bookmark-btn ${bookmarked ? 'bookmarked' : ''}" data-post-id="${post._id}" onclick="event.stopPropagation(); toggleBookmark('${post._id}', this)" title="Save post">
-          <i class="fa${bookmarked ? 's' : 'r'} fa-bookmark"></i>
+        <button type="button" class="bookmark-btn ${isBookmarked ? 'bookmarked' : ''}" onclick="toggleBookmark('${post._id}', this)">
+          <i class="${isBookmarked ? 'fas' : 'far'} fa-bookmark"></i>
         </button>
-        <button type="button" class="share-btn" data-post-id="${post._id}" onclick="event.stopPropagation(); sharePost('${post._id}')" title="Share post">
+        <button type="button" class="share-btn" onclick="sharePost('${post._id}', '${escapeHtml(post.user.name)}')">
           <i class="fas fa-share-alt"></i>
         </button>
       </div>
@@ -1061,689 +1108,693 @@ function renderPost(post) {
   `;
 }
 
-// Optimistic Bookmark
-window.toggleBookmark = async (postId, btn) => {
-  if (pendingBookmarks.has(postId)) return;
-  pendingBookmarks.add(postId);
+function handlePostMediaTap(e, postId) {
+  const now = Date.now();
+  if (lastTapPostId === postId && now - lastTapTime < 340) {
+    const card = document.getElementById(`post-${postId}`);
+    if (card) {
+      const heart = document.createElement('i');
+      heart.className = 'fas fa-heart heart-pop';
+      card.appendChild(heart);
+      setTimeout(() => heart.remove(), 780);
+    }
+    const likeBtn = document.getElementById(`like-btn-${postId}`);
+    if (likeBtn && !likeBtn.classList.contains('liked')) {
+      toggleLike(postId);
+    }
+    lastTapTime = 0;
+  } else {
+    lastTapPostId = postId;
+    lastTapTime = now;
+  }
+}
 
-  const wasBookmarked = userBookmarks.has(postId);
-  const nextBookmarked = !wasBookmarked;
+async function votePoll(postId, optionIndex) {
+  try {
+    const res = await apiFetch(`/api/posts/${postId}/vote`, {
+      method: 'POST',
+      body: JSON.stringify({ optionIndex })
+    });
+    const el = document.getElementById(`poll-${postId}`);
+    if (el && res.poll) {
+      el.outerHTML = renderPollHtml(postId, res.poll);
+    }
+  } catch (err) {
+    showToast(err.message, 'error');
+  }
+}
 
-  // Optimistic UI update
-  if (nextBookmarked) userBookmarks.add(postId);
-  else userBookmarks.delete(postId);
-  document.querySelectorAll(`.bookmark-btn[data-post-id="${postId}"]`).forEach(b => {
-    b.classList.toggle('bookmarked', nextBookmarked);
-    b.innerHTML = `<i class="fa${nextBookmarked ? 's' : 'r'} fa-bookmark"></i>`;
-  });
+async function reactToPost(postId, emoji) {
+  try {
+    const res = await apiFetch(`/api/posts/${postId}/react`, {
+      method: 'POST',
+      body: JSON.stringify({ emoji })
+    });
+    const el = document.getElementById(`reactions-${postId}`);
+    if (el && res.reactions) {
+      el.outerHTML = renderReactionsBarHtml(postId, res.reactions);
+    }
+  } catch (err) {
+    showToast(err.message, 'error');
+  }
+}
+
+async function toggleLike(postId) {
+  const btn = document.getElementById(`like-btn-${postId}`);
+  if (!btn) return;
+  const countEl = btn.querySelector('.like-count');
+  const icon = btn.querySelector('i');
+  const wasLiked = btn.classList.contains('liked');
+  const prevCount = parseInt(countEl.textContent, 10) || 0;
+
+  btn.classList.toggle('liked', !wasLiked);
+  icon.className = !wasLiked ? 'fas fa-heart' : 'far fa-heart';
+  countEl.textContent = Math.max(0, prevCount + (wasLiked ? -1 : 1));
 
   try {
-    const data = await apiRequest(`/api/posts/${postId}/bookmark`, { method: 'POST' });
-    showToast(data.bookmarked ? 'Post saved!' : 'Removed from saved', 'info');
+    const res = await apiFetch(`/api/posts/${postId}/like`, { method: 'PUT' });
+    countEl.textContent = (res.likes || []).length;
+    btn.classList.toggle('liked', !!res.liked);
+    icon.className = res.liked ? 'fas fa-heart' : 'far fa-heart';
   } catch (err) {
-    // Rollback
-    if (wasBookmarked) userBookmarks.add(postId);
-    else userBookmarks.delete(postId);
-    document.querySelectorAll(`.bookmark-btn[data-post-id="${postId}"]`).forEach(b => {
-      b.classList.toggle('bookmarked', wasBookmarked);
-      b.innerHTML = `<i class="fa${wasBookmarked ? 's' : 'r'} fa-bookmark"></i>`;
-    });
+    btn.classList.toggle('liked', wasLiked);
+    icon.className = wasLiked ? 'fas fa-heart' : 'far fa-heart';
+    countEl.textContent = prevCount;
+    showToast(err.message, 'error');
+  }
+}
+
+async function toggleBookmark(postId, btn) {
+  try {
+    const res = await apiFetch(`/api/posts/${postId}/bookmark`, { method: 'POST' });
+    if (res.bookmarked) {
+      bookmarkedPostIds.add(String(postId));
+      btn.classList.add('bookmarked');
+      btn.innerHTML = '<i class="fas fa-bookmark"></i>';
+      showToast('Post saved!', 'success');
+    } else {
+      bookmarkedPostIds.delete(String(postId));
+      btn.classList.remove('bookmarked');
+      btn.innerHTML = '<i class="far fa-bookmark"></i>';
+      showToast('Removed from saved posts', 'info');
+    }
+  } catch (err) {
+    showToast(err.message, 'error');
+  }
+}
+
+async function loadBookmarks() {
+  const modal = document.getElementById('bookmarks-modal');
+  const list = document.getElementById('bookmarks-list');
+  list.innerHTML = renderSkeletons(2);
+  modal.classList.add('active');
+  try {
+    const posts = await apiFetch('/api/posts/bookmarks');
+    bookmarkedPostIds = new Set(posts.map(p => String(p._id)));
+    if (!posts.length) {
+      list.innerHTML = '<div class="empty-state">No saved posts yet. Tap the bookmark icon on any post to save it here.</div>';
+      return;
+    }
+    list.innerHTML = posts.map(renderPostCard).join('');
+  } catch (err) {
+    list.innerHTML = `<div class="empty-state">${escapeHtml(err.message)}</div>`;
+  }
+}
+
+function sharePost(postId, authorName) {
+  const url = `${window.location.origin}/?post=${postId}`;
+  if (navigator.share) {
+    navigator.share({ title: `Post by ${authorName} on Swarg Social`, url }).catch(() => {});
+  } else {
+    navigator.clipboard?.writeText(url);
+    showToast('Post link copied!', 'success');
+  }
+}
+
+async function submitNewPost() {
+  const content = document.getElementById('post-content').value.trim();
+  const pollVisible = !document.getElementById('poll-builder').classList.contains('hidden');
+  const pollOptions = pollVisible
+    ? Array.from(document.querySelectorAll('.poll-opt-input')).map(i => i.value.trim()).filter(Boolean)
+    : [];
+
+  if (!content && !pendingPostMedia.length && pollOptions.length < 2) {
+    showToast('Write something, attach an image, or add at least 2 poll options.', 'warning');
+    return;
+  }
+
+  const btn = document.getElementById('submit-post');
+  btn.disabled = true;
+  try {
+    showLoading();
+    const payload = { content, media: pendingPostMedia };
+    if (pollOptions.length >= 2) payload.poll = { options: pollOptions };
+    await apiFetch('/api/posts', { method: 'POST', body: JSON.stringify(payload) });
+    hideLoading();
+    document.getElementById('create-post-modal').classList.remove('active');
+    showToast('Post published!', 'success');
+    if (currentView === 'feed') loadFeed(true);
+    else if (currentView === 'profile') loadProfile(currentUser._id);
+  } catch (err) {
+    hideLoading();
     showToast(err.message, 'error');
   } finally {
-    pendingBookmarks.delete(postId);
+    btn.disabled = false;
   }
-};
+}
 
-// Share Post
-window.sharePost = async (postId) => {
-  const card = document.querySelector(`.post-card[data-post-id="${postId}"]`);
-  const text = card?.querySelector('.post-content')?.textContent?.trim() || 'Check out this post on Swarg Social!';
-  const shareUrl = `${window.location.origin}/?post=${postId}`;
+async function openEditPostModal(postId) {
+  currentEditPostId = postId;
   try {
-    if (navigator.share) {
-      await navigator.share({ title: 'Swarg Social', text, url: shareUrl });
-    } else {
-      await navigator.clipboard.writeText(`${text}\n${shareUrl}`);
-      showToast('Post link copied to clipboard!', 'success');
-    }
-  } catch {}
-};
-
-// Edit Post
-function openEditPostModal(postId) {
-  const card = document.querySelector(`.post-card[data-post-id="${postId}"]`);
-  const contentEl = card?.querySelector('.post-content');
-  editingPostId = postId;
-  document.getElementById('edit-post-content').value = contentEl ? contentEl.textContent : '';
-  document.getElementById('edit-post-modal').classList.add('active');
+    const post = await apiFetch(`/api/posts/${postId}`);
+    document.getElementById('edit-post-content').value = post.content || '';
+    document.getElementById('edit-post-modal').classList.add('active');
+  } catch (err) {
+    showToast(err.message, 'error');
+  }
 }
 
 async function saveEditedPost() {
-  if (!editingPostId) return;
-  const newContent = document.getElementById('edit-post-content').value.trim();
-  const btn = document.getElementById('save-edit-post');
-  btn.disabled = true;
-  btn.textContent = 'Saving...';
+  if (!currentEditPostId) return;
+  const content = document.getElementById('edit-post-content').value.trim();
   try {
-    await apiRequest(`/api/posts/${editingPostId}`, {
+    await apiFetch(`/api/posts/${currentEditPostId}`, {
       method: 'PUT',
-      body: JSON.stringify({ content: newContent })
+      body: JSON.stringify({ content })
     });
-    document.querySelectorAll(`.post-card[data-post-id="${editingPostId}"] .post-content`).forEach(el => {
-      el.textContent = newContent;
-    });
-    invalidateCache(['feed']);
+    const el = document.getElementById(`post-content-${currentEditPostId}`);
+    if (el) el.innerHTML = formatPostText(content);
     document.getElementById('edit-post-modal').classList.remove('active');
     showToast('Post updated!', 'success');
   } catch (err) {
     showToast(err.message, 'error');
-  } finally {
-    btn.disabled = false;
-    btn.textContent = 'Save Changes';
   }
 }
 
-// Optimistic Follow from Post
-window.toggleFollowFromPost = async (userId, btn) => {
-  if (pendingFollows.has(userId)) return;
-  pendingFollows.add(userId);
-
-  const wasFollowing = btn.classList.contains('following');
-  const nextFollowing = !wasFollowing;
-
-  document.querySelectorAll(`.follow-btn-small[data-user-id="${userId}"]`).forEach(b => {
-    b.textContent = nextFollowing ? 'Unfollow' : 'Follow';
-    b.classList.toggle('following', nextFollowing);
-  });
-
+async function deletePost(postId) {
+  const ok = await showPopup('Delete Post', 'Are you sure you want to delete this post?', true);
+  if (!ok) return;
   try {
-    if (wasFollowing) {
-      await apiRequest(`/api/follow/${userId}`, { method: 'DELETE' });
-    } else {
-      await apiRequest(`/api/follow/${userId}`, { method: 'POST' });
-    }
-    invalidateCache(['feed', 'users']);
+    await apiFetch(`/api/posts/${postId}`, { method: 'DELETE' });
+    document.getElementById(`post-${postId}`)?.remove();
+    showToast('Post deleted', 'success');
   } catch (err) {
-    document.querySelectorAll(`.follow-btn-small[data-user-id="${userId}"]`).forEach(b => {
-      b.textContent = wasFollowing ? 'Unfollow' : 'Follow';
-      b.classList.toggle('following', wasFollowing);
-    });
     showToast(err.message, 'error');
-  } finally {
-    pendingFollows.delete(userId);
   }
-};
-
-function attachPostListeners(root = document) {
-  root.querySelectorAll('.like-btn').forEach(btn => {
-    if (btn.dataset.bound) return;
-    btn.dataset.bound = '1';
-    btn.addEventListener('click', async (e) => {
-      e.stopPropagation();
-      const postId = btn.dataset.postId;
-      if (pendingLikes.has(postId)) return;
-      pendingLikes.add(postId);
-
-      const countSpan = btn.querySelector('.like-count');
-      const wasLiked = btn.classList.contains('liked');
-      const prevCount = parseInt(countSpan.textContent, 10) || 0;
-      const nextLiked = !wasLiked;
-      const nextCount = Math.max(0, prevCount + (nextLiked ? 1 : -1));
-
-      // Instant optimistic update
-      btn.classList.toggle('liked', nextLiked);
-      countSpan.textContent = nextCount;
-
-      try {
-        const data = await apiRequest(`/api/posts/${postId}/like`, { method: 'PUT' });
-        const serverLiked = data.likes.some(id => id.toString() === currentUser._id.toString());
-        document.querySelectorAll(`.like-btn[data-post-id="${postId}"]`).forEach(b => {
-          b.classList.toggle('liked', serverLiked);
-          b.querySelector('.like-count').textContent = data.likes.length;
-        });
-        invalidateCache(['feed']);
-      } catch (err) {
-        btn.classList.toggle('liked', wasLiked);
-        countSpan.textContent = prevCount;
-        showToast(err.message, 'error');
-      } finally {
-        pendingLikes.delete(postId);
-      }
-    });
-  });
-
-  root.querySelectorAll('.comment-btn').forEach(btn => {
-    if (btn.dataset.bound) return;
-    btn.dataset.bound = '1';
-    btn.addEventListener('click', (e) => {
-      e.stopPropagation();
-      currentPostId = btn.dataset.postId;
-      loadCommentsModal(currentPostId);
-    });
-  });
-
-  root.querySelectorAll('.edit-post-btn').forEach(btn => {
-    if (btn.dataset.bound) return;
-    btn.dataset.bound = '1';
-    btn.addEventListener('click', (e) => {
-      e.stopPropagation();
-      openEditPostModal(btn.dataset.postId);
-    });
-  });
-
-  root.querySelectorAll('.delete-post-btn').forEach(btn => {
-    if (btn.dataset.bound) return;
-    btn.dataset.bound = '1';
-    btn.addEventListener('click', (e) => {
-      e.stopPropagation();
-      const postId = btn.dataset.postId;
-      showPopup('Delete this post?', 'confirm', async (confirmed) => {
-        if (confirmed) {
-          try {
-            await apiRequest(`/api/posts/${postId}`, { method: 'DELETE' });
-            document.querySelectorAll(`.post-card[data-post-id="${postId}"]`).forEach(el => el.remove());
-            invalidateCache(['feed', 'notifications']);
-            showToast('Post deleted', 'info');
-          } catch (err) {
-            showToast(err.message, 'error');
-          }
-        }
-      });
-    });
-  });
 }
 
-async function loadCommentsModal(postId) {
+async function openComments(postId) {
+  currentCommentPostId = postId;
   const modal = document.getElementById('comments-modal');
   const list = document.getElementById('comments-list');
-  const input = document.getElementById('comment-input');
-  const submitBtn = document.getElementById('submit-comment');
-
-  list.innerHTML = renderSkeletonCards(2);
+  list.innerHTML = renderSkeletons(2);
   modal.classList.add('active');
-
   try {
-    const post = await apiRequest(`/api/posts/${postId}`);
-    renderCommentsList(postId, post.comments || []);
-
-    const sendComment = async () => {
-      const text = input.value.trim();
-      if (!text || submitBtn.disabled) return;
-      submitBtn.disabled = true;
-      input.value = '';
-
-      // Optimistic append
-      const emptyMsg = list.querySelector('.empty-state');
-      if (emptyMsg) emptyMsg.remove();
-      const tempId = 'temp-' + Date.now();
-      list.insertAdjacentHTML('beforeend', `
-        <div class="comment-item" data-temp-id="${tempId}" style="opacity:0.75;">
-          ${currentUser.profilePic
-            ? `<img src="${currentUser.profilePic}" style="width:32px;height:32px;border-radius:50%;object-fit:cover;">`
-            : `<div class="default-avatar" style="width:32px;height:32px;">${escapeHtml(currentUser.name.charAt(0).toUpperCase())}</div>`}
-          <div class="comment-body">
-            <strong>@${escapeHtml(currentUser.username)}</strong> ${escapeHtml(text)}
-            <div class="comment-time">Just now</div>
-          </div>
-        </div>
-      `);
-      list.scrollTop = list.scrollHeight;
-
-      try {
-        const updatedComments = await apiRequest(`/api/posts/${postId}/comment`, {
-          method: 'POST',
-          body: JSON.stringify({ text })
-        });
-        renderCommentsList(postId, updatedComments);
-        document.querySelectorAll(`.comment-btn[data-post-id="${postId}"] .comment-count`).forEach(span => {
-          span.textContent = updatedComments.length;
-        });
-        invalidateCache(['feed']);
-      } catch (err) {
-        list.querySelector(`[data-temp-id="${tempId}"]`)?.remove();
-        input.value = text;
-        showToast(err.message, 'error');
-      } finally {
-        submitBtn.disabled = false;
-      }
-    };
-
-    submitBtn.onclick = sendComment;
-    input.onkeydown = (e) => {
-      if (e.key === 'Enter') {
-        e.preventDefault();
-        sendComment();
-      }
-    };
+    const post = await apiFetch(`/api/posts/${postId}`);
+    renderCommentsList(post);
   } catch (err) {
-    modal.classList.remove('active');
-    showToast(err.message, 'error');
+    list.innerHTML = `<div class="empty-state">${escapeHtml(err.message)}</div>`;
   }
 }
 
-function renderCommentsList(postId, comments) {
+function renderCommentsList(post) {
   const list = document.getElementById('comments-list');
+  const comments = post.comments || [];
+  const countEl = document.getElementById(`comment-count-${post._id}`);
+  if (countEl) countEl.textContent = comments.length;
+
   if (!comments.length) {
-    list.innerHTML = '<div class="empty-state">No comments yet. Be the first!</div>';
+    list.innerHTML = '<div class="empty-state">No comments yet. Be the first to comment!</div>';
     return;
   }
-  list.innerHTML = comments.map(c => `
-    <div class="comment-item">
-      ${c.user?.profilePic
-        ? `<img src="${c.user.profilePic}" style="width:32px;height:32px;border-radius:50%;object-fit:cover;" loading="lazy">`
-        : `<div class="default-avatar" style="width:32px;height:32px;">${escapeHtml(c.user?.name?.charAt(0).toUpperCase() || '?')}</div>`}
-      <div class="comment-body">
-        <strong>@${escapeHtml(c.user?.username || 'user')}</strong> ${escapeHtml(c.text)}
-        <div class="comment-time">${formatTime(c.createdAt)}</div>
+  list.innerHTML = comments.map(c => {
+    const canDel =
+      String(c.user?._id) === String(currentUser._id) ||
+      String(post.user?._id) === String(currentUser._id) ||
+      isOwner();
+    return `
+      <div class="comment-item" id="comment-${c._id}">
+        ${getAvatarHtml(c.user, 34)}
+        <div class="comment-body">
+          <div style="display:flex;align-items:center;gap:4px;font-weight:600;cursor:pointer;" onclick="document.getElementById('comments-modal').classList.remove('active'); loadProfile('${c.user?._id}')">
+            ${escapeHtml(c.user?.name || 'User')} ${renderBadges(c.user)}
+          </div>
+          <div style="margin-top:2px;">${formatPostText(c.text)}</div>
+          <div class="comment-time">${timeAgo(c.createdAt)}</div>
+        </div>
+        ${canDel ? `<button type="button" class="delete-comment" onclick="deleteComment('${post._id}', '${c._id}')"><i class="fas fa-trash"></i></button>` : ''}
       </div>
-      ${c.user?._id === currentUser._id ? `<button type="button" class="delete-comment" data-comment-id="${c._id}" title="Delete comment"><i class="fas fa-trash"></i></button>` : ''}
-    </div>
-  `).join('');
-
-  list.querySelectorAll('.delete-comment').forEach(btn => {
-    btn.addEventListener('click', async (e) => {
-      const commentId = e.currentTarget.dataset.commentId;
-      try {
-        await apiRequest(`/api/posts/${postId}/comment/${commentId}`, { method: 'DELETE' });
-        const item = btn.closest('.comment-item');
-        item?.remove();
-        const remaining = list.querySelectorAll('.comment-item').length;
-        document.querySelectorAll(`.comment-btn[data-post-id="${postId}"] .comment-count`).forEach(span => {
-          span.textContent = remaining;
-        });
-        if (remaining === 0) list.innerHTML = '<div class="empty-state">No comments yet.</div>';
-        invalidateCache(['feed']);
-      } catch (err) {
-        showToast(err.message, 'error');
-      }
-    });
-  });
+    `;
+  }).join('');
 }
 
-// ==================== Search ====================
-async function renderSearch() {
-  contentArea.innerHTML = `
-    <div class="view active" id="search-view">
-      <div class="search-box glass-card">
-        <i class="fas fa-search"></i>
-        <input type="text" id="search-input" placeholder="Search by name, @username, or SSN...">
-      </div>
-      <div id="search-results">${renderSkeletonCards(3)}</div>
-    </div>
-  `;
-  document.getElementById('search-input').addEventListener('input', debounce(handleSearch, 300));
-  await loadAllUsers();
-}
-
-async function loadAllUsers() {
-  const now = Date.now();
-  if (viewCache.users.data && now - viewCache.users.ts < CACHE_TTL) {
-    displayUsers(viewCache.users.data);
-    return;
-  }
+async function submitComment() {
+  const input = document.getElementById('comment-input');
+  const text = input.value.trim();
+  if (!text || !currentCommentPostId) return;
+  input.value = '';
   try {
-    const seq = ++searchSeq;
-    const users = await apiRequest('/api/users/all?page=1');
-    if (seq !== searchSeq) return;
-    viewCache.users.data = users;
-    viewCache.users.ts = Date.now();
-    displayUsers(users);
+    await apiFetch(`/api/posts/${currentCommentPostId}/comment`, {
+      method: 'POST',
+      body: JSON.stringify({ text })
+    });
+    const post = await apiFetch(`/api/posts/${currentCommentPostId}`);
+    renderCommentsList(post);
   } catch (err) {
     showToast(err.message, 'error');
   }
 }
 
-function displayUsers(users) {
-  const resultsDiv = document.getElementById('search-results');
-  if (!resultsDiv) return;
-  // Safety filter: never show own profile in search list
-  const filtered = (users || []).filter(u => u._id !== currentUser._id);
-  if (!filtered.length) {
-    resultsDiv.innerHTML = '<div class="empty-state">No matching users found.</div>';
-    return;
-  }
-  resultsDiv.innerHTML = filtered.map(u => `
-    <div class="user-item" data-user-id="${u._id}">
-      ${u.profilePic
-        ? `<img src="${u.profilePic}" loading="lazy" alt="${escapeHtml(u.name)}">`
-        : `<div class="default-avatar" style="width:48px;height:48px;">${escapeHtml(u.name.charAt(0).toUpperCase())}</div>`}
-      <div class="user-info">
-        <h4>
-          <span>${escapeHtml(u.name)}</span>
-          ${u.verified ? '<span class="verified-badge">✓</span>' : ''}
-          ${u.ownerBadge ? '<span class="owner-badge">👑</span>' : ''}
-        </h4>
-        <p>@${escapeHtml(u.username)} · SSN: ${escapeHtml(u.ssn)}</p>
-      </div>
-      <div class="user-item-actions">
-        <button type="button" class="follow-btn btn-secondary" data-user-id="${u._id}">${u.isFollowing ? 'Unfollow' : 'Follow'}</button>
-        <button type="button" class="chat-btn btn-primary" data-user-id="${u._id}" title="Message"><i class="fas fa-comment"></i></button>
-      </div>
-    </div>
-  `).join('');
-
-  resultsDiv.querySelectorAll('.user-item').forEach(item => {
-    item.addEventListener('click', (e) => {
-      if (!e.target.closest('button')) openProfile(item.dataset.userId);
-    });
-  });
-
-  resultsDiv.querySelectorAll('.follow-btn').forEach(btn => {
-    btn.addEventListener('click', async (e) => {
-      e.stopPropagation();
-      await toggleFollow(btn.dataset.userId, btn);
-    });
-  });
-
-  resultsDiv.querySelectorAll('.chat-btn').forEach(btn => {
-    btn.addEventListener('click', async (e) => {
-      e.stopPropagation();
-      await navigateToChat(btn.dataset.userId);
-    });
-  });
-}
-
-async function handleSearch() {
-  const input = document.getElementById('search-input');
-  if (!input) return;
-  const query = input.value.trim();
-  if (query.length < 2) {
-    loadAllUsers();
-    return;
-  }
-  const seq = ++searchSeq;
+async function deleteComment(postId, commentId) {
   try {
-    const users = await apiRequest(`/api/users/search?q=${encodeURIComponent(query)}`);
-    if (seq !== searchSeq) return; // Ignore stale out-of-order response
-    displayUsers(users);
+    await apiFetch(`/api/posts/${postId}/comment/${commentId}`, { method: 'DELETE' });
+    document.getElementById(`comment-${commentId}`)?.remove();
+    const countEl = document.getElementById(`comment-count-${postId}`);
+    if (countEl) countEl.textContent = Math.max(0, (parseInt(countEl.textContent, 10) || 1) - 1);
   } catch (err) {
-    if (seq === searchSeq) showToast(err.message, 'error');
+    showToast(err.message, 'error');
   }
 }
 
-// ==================== Notifications ====================
-async function renderNotifications() {
-  contentArea.innerHTML = `
-    <div class="view active" id="notifications-view">
+async function toggleFollowFromPost(userId, btn) {
+  const isFollowing = btn.classList.contains('following');
+  try {
+    await apiFetch(`/api/follow/${userId}`, { method: isFollowing ? 'DELETE' : 'POST' });
+    btn.classList.toggle('following', !isFollowing);
+    btn.textContent = !isFollowing ? 'Following' : 'Follow';
+  } catch (err) {
+    showToast(err.message, 'error');
+  }
+}
+
+// ========== NOTIFICATIONS (FULL OVERHAUL) ==========
+async function loadNotifications(showSkeleton = true) {
+  const area = document.getElementById('content-area');
+  if (showSkeleton) {
+    area.innerHTML = `
       <div class="notifications-header">
         <h3>Notifications</h3>
-        <button type="button" class="btn-secondary" id="mark-all-read-btn" style="padding:6px 14px; font-size:0.8rem;">Mark all read</button>
-      </div>
-      <div id="notifications-container">${renderSkeletonCards(3)}</div>
-    </div>
-  `;
-  document.getElementById('mark-all-read-btn').onclick = async () => {
-    try {
-      await apiRequest('/api/notifications/read-all', { method: 'POST' });
-      document.querySelectorAll('.notification-item.unread').forEach(el => el.classList.remove('unread'));
-      invalidateCache(['notifications']);
-      showToast('All notifications marked as read', 'success');
-    } catch (err) {
-      showToast(err.message, 'error');
-    }
-  };
-  await loadNotifications();
-}
-
-async function loadNotifications() {
-  try {
-    const notifications = await apiRequest('/api/notifications');
-    viewCache.notifications.data = notifications;
-    viewCache.notifications.ts = Date.now();
-    const container = document.getElementById('notifications-container');
-    if (!container) return;
-    if (notifications.length === 0) {
-      container.innerHTML = '<div class="empty-state">No notifications yet.</div>';
-      return;
-    }
-    container.innerHTML = notifications.map(n => `
-      <div class="notification-item ${n.read ? '' : 'unread'}" data-notification-id="${n._id}" data-type="${n.type}" data-from="${n.from?._id || ''}" data-post="${n.post?._id || ''}" data-group="${n.group?._id || ''}">
-        ${n.from?.profilePic
-          ? `<img src="${n.from.profilePic}" loading="lazy">`
-          : `<div class="default-avatar" style="width:42px;height:42px;">${escapeHtml(n.from?.name?.charAt(0).toUpperCase() || 'S')}</div>`}
-        <div class="notification-content">
-          <div class="notification-text">${escapeHtml(n.message)}</div>
-          <div class="notification-time">${formatTime(n.createdAt)}</div>
+        <div class="notifications-actions">
+          <button type="button" class="btn-secondary" style="padding:6px 12px;font-size:0.78rem;" onclick="markAllNotificationsRead()">Mark all read</button>
+          <button type="button" class="btn-secondary" style="padding:6px 12px;font-size:0.78rem;color:var(--accent);" onclick="clearAllNotifications()">Clear all</button>
         </div>
       </div>
-    `).join('');
+      <div id="notif-view-list">${renderSkeletons(3)}</div>
+    `;
+  }
 
-    container.querySelectorAll('.notification-item').forEach(item => {
-      item.addEventListener('click', async () => {
-        const id = item.dataset.notificationId;
-        item.classList.remove('unread');
-        apiRequest(`/api/notifications/${id}/read`, { method: 'POST' }).catch(() => {});
-        const type = item.dataset.type;
-        if (type === 'follow' && item.dataset.from) {
-          openProfile(item.dataset.from);
-        } else if ((type === 'like' || type === 'comment' || type === 'post') && item.dataset.post) {
-          loadCommentsModal(item.dataset.post);
-        } else if (type === 'message' && item.dataset.from) {
-          navigateToChat(item.dataset.from);
-        } else if (type === 'group_message' || type === 'group_add' || type === 'group_admin') {
-          loadView('chats');
-        }
-        document.getElementById('notifications-modal')?.classList.remove('active');
-      });
-    });
+  try {
+    const notifs = await apiFetch('/api/notifications');
+    const unread = notifs.filter(n => !n.read).length;
+    unreadNotifCount = unread;
+    updateBadgeEl('notif-badge', unreadNotifCount);
+
+    const list = document.getElementById('notif-view-list');
+    if (!list) return;
+    if (!notifs.length) {
+      list.innerHTML = `<div class="empty-state"><i class="far fa-bell-slash" style="font-size:2rem;display:block;margin-bottom:10px;opacity:0.6;"></i>You're all caught up! No notifications right now.</div>`;
+      return;
+    }
+
+    list.innerHTML = notifs.map(n => {
+      const avatar = n.from
+        ? getAvatarHtml(n.from, 42)
+        : `<div class="default-avatar" style="width:42px;height:42px;font-size:18px;">📢</div>`;
+      const targetPostId = n.post?._id || '';
+      const targetFromId = n.from?._id || '';
+      return `
+        <div class="notification-item ${n.read ? '' : 'unread'}" id="notif-${n._id}" onclick="handleNotificationClick('${n._id}', '${escapeHtml(n.type)}', '${targetPostId}', '${targetFromId}')">
+          ${avatar}
+          <div class="notification-content">
+            <div class="notification-text">${escapeHtml(n.message || 'New notification')}</div>
+            <div class="notification-time">${timeAgo(n.createdAt)}</div>
+          </div>
+          <button type="button" class="delete-notif-btn" title="Remove notification" onclick="event.stopPropagation(); deleteNotification('${n._id}')">
+            <i class="fas fa-times"></i>
+          </button>
+        </div>
+      `;
+    }).join('');
+  } catch (err) {
+    const list = document.getElementById('notif-view-list');
+    if (list) list.innerHTML = `<div class="empty-state">${escapeHtml(err.message)}</div>`;
+  }
+}
+
+async function handleNotificationClick(notifId, type, postId, fromId) {
+  const el = document.getElementById(`notif-${notifId}`);
+  if (el && el.classList.contains('unread')) {
+    el.classList.remove('unread');
+    unreadNotifCount = Math.max(0, unreadNotifCount - 1);
+    updateBadgeEl('notif-badge', unreadNotifCount);
+    apiFetch(`/api/notifications/${notifId}/read`, { method: 'POST' }).catch(() => {});
+  }
+
+  if ((type === 'like' || type === 'comment' || type === 'post') && postId) {
+    openComments(postId);
+  } else if (type === 'follow' && fromId) {
+    loadProfile(fromId);
+  } else if (type === 'message' && fromId) {
+    try {
+      const user = await apiFetch(`/api/users/${fromId}`);
+      openPrivateChat(user);
+    } catch {
+      switchView('chats');
+    }
+  } else if (type === 'group_message' || type === 'group_add' || type === 'group_admin') {
+    switchView('chats');
+  }
+}
+
+async function markAllNotificationsRead() {
+  try {
+    await apiFetch('/api/notifications/read-all', { method: 'POST' });
+    unreadNotifCount = 0;
+    updateBadgeEl('notif-badge', 0);
+    document.querySelectorAll('.notification-item.unread').forEach(el => el.classList.remove('unread'));
+    showToast('All notifications marked as read', 'success');
   } catch (err) {
     showToast(err.message, 'error');
   }
 }
 
-function handleNewNotification() {
-  invalidateCache(['notifications']);
-  if (document.getElementById('notifications-view')?.classList.contains('active')) {
-    loadNotifications();
+async function clearAllNotifications() {
+  const ok = await showPopup('Clear Notifications', 'Delete all your notifications?', true);
+  if (!ok) return;
+  try {
+    await apiFetch('/api/notifications/clear', { method: 'POST' });
+    unreadNotifCount = 0;
+    updateBadgeEl('notif-badge', 0);
+    loadNotifications(false);
+    showToast('Notifications cleared', 'success');
+  } catch (err) {
+    showToast(err.message, 'error');
   }
 }
 
-// ==================== Profile ====================
-async function renderProfile(userId) {
-  contentArea.innerHTML = `<div class="view active" id="profile-view">${renderSkeletonCards(3)}</div>`;
-  if (!currentUser) {
-    try {
-      currentUser = await apiRequest('/api/auth/me');
-      setCachedUser(currentUser);
-    } catch {
-      showToast('Failed to load profile', 'error');
-      return;
-    }
-  }
-  const isOwn = userId === currentUser._id;
+async function deleteNotification(notifId) {
   try {
-    const requests = [
-      apiRequest(`/api/users/${userId}`),
-      apiRequest(`/api/posts/user/${userId}`)
-    ];
-    if (isOwn) requests.push(apiRequest('/api/users/suggestions').catch(() => []));
-    const [user, posts, suggestions = []] = await Promise.all(requests);
-
-    // Record profile view non-blocking when viewing someone else
-    if (!isOwn) {
-      apiRequest(`/api/users/${userId}/view`, { method: 'POST' }).catch(() => {});
+    const el = document.getElementById(`notif-${notifId}`);
+    if (el?.classList.contains('unread')) {
+      unreadNotifCount = Math.max(0, unreadNotifCount - 1);
+      updateBadgeEl('notif-badge', unreadNotifCount);
     }
+    el?.remove();
+    await apiFetch(`/api/notifications/${notifId}`, { method: 'DELETE' });
+  } catch (err) {
+    showToast(err.message, 'error');
+  }
+}
 
-    let broadcastHtml = '';
-    if (isOwn && currentUser.username === 'amar') {
-      try {
-        const broadcast = await apiRequest('/api/users/swarg');
-        broadcastHtml = `
-          <div class="broadcast-card glass-card" style="margin-bottom:16px; padding:15px; display:flex; align-items:center; gap:15px; cursor:pointer;" onclick="navigateToChat('${broadcast._id}')">
-            ${broadcast.profilePic ? `<img src="${broadcast.profilePic}" style="width:50px;height:50px;border-radius:50%;">` : `<div class="default-avatar" style="width:50px;height:50px;">S</div>`}
-            <div>
-              <h4>${escapeHtml(broadcast.name)} ${broadcast.verified ? '<span class="verified-badge">✓</span>' : ''}</h4>
-              <p style="font-size:0.82rem; color:var(--text-secondary);">Broadcast channel – only you can message</p>
-            </div>
-          </div>
-        `;
-      } catch {}
-    }
+// ========== SEARCH VIEW ==========
+async function loadSearchView() {
+  const area = document.getElementById('content-area');
+  area.innerHTML = `
+    <div class="search-box glass-card">
+      <i class="fas fa-search"></i>
+      <input type="text" id="global-search-input" placeholder="Search people by name, @username, or SSN...">
+    </div>
+    <div id="suggestions-container"></div>
+    <div id="search-results">${renderSkeletons(3)}</div>
+  `;
 
-    const profileHtml = `
-      <div class="view active" id="profile-view">
-        <div class="profile-header glass-card">
-          <div style="position: relative;">
-            ${user.profilePic
-              ? `<img src="${user.profilePic}" class="profile-avatar" alt="${escapeHtml(user.name)}">`
-              : `<div class="default-avatar profile-avatar" style="width:80px;height:80px;font-size:1.8rem;">${escapeHtml(user.name.charAt(0).toUpperCase())}</div>`}
-          </div>
-          ${isOwn ? `<i class="fas fa-cog settings-icon" title="Settings" onclick="document.getElementById('settings-modal').classList.add('active')"></i>` : ''}
-          <div style="flex:1; min-width:180px;">
-            <h3>
-              ${escapeHtml(user.name)}
-              ${user.verified ? '<span class="verified-badge">✓</span>' : ''}
-              ${user.ownerBadge ? '<span class="owner-badge">👑</span>' : ''}
-            </h3>
-            <p style="color:var(--text-secondary); font-size:0.9rem;">@${escapeHtml(user.username)}</p>
-            <p style="color:var(--text-secondary); font-size:0.82rem;">Swarg SSN: ${escapeHtml(user.ssn)}</p>
-            <div class="profile-stats">
-              <div class="stat" id="followers-stat">
-                <div class="stat-number">${user.followersCount || 0}</div>
-                <div class="stat-label">Followers</div>
-              </div>
-              <div class="stat" id="following-stat">
-                <div class="stat-number">${user.followingCount || 0}</div>
-                <div class="stat-label">Following</div>
-              </div>
-              <div class="stat">
-                <div class="stat-number">${user.postsCount || 0}</div>
-                <div class="stat-label">Posts</div>
-              </div>
-            </div>
-            ${!isOwn ? `
-              <div style="display:flex; gap:8px; margin-top:12px; flex-wrap:wrap;">
-                <button type="button" class="follow-btn btn-primary" style="padding:9px 20px;" data-user-id="${userId}">${user.isFollowing ? 'Unfollow' : 'Follow'}</button>
-                <button type="button" class="btn-secondary" onclick="navigateToChat('${userId}')"><i class="fas fa-comment"></i> Message</button>
-                <button type="button" class="add-contact-btn btn-secondary" data-user-id="${userId}"><i class="fas fa-user-plus"></i></button>
-              </div>
-            ` : ''}
-          </div>
-        </div>
+  document.getElementById('global-search-input')?.addEventListener('input', (e) => {
+    clearTimeout(searchDebounce);
+    const q = e.target.value.trim();
+    searchDebounce = setTimeout(() => runUserSearch(q), 260);
+  });
 
-        ${user.bio || user.work || user.education || user.location || user.relationship ? `
-        <div class="profile-details glass-card">
-          ${user.bio ? `<div class="detail-item"><i class="fas fa-quote-right"></i> <span>${escapeHtml(user.bio)}</span></div>` : ''}
-          ${user.work ? `<div class="detail-item"><i class="fas fa-briefcase"></i> <span>${escapeHtml(user.work)}</span></div>` : ''}
-          ${user.education ? `<div class="detail-item"><i class="fas fa-graduation-cap"></i> <span>${escapeHtml(user.education)}</span></div>` : ''}
-          ${user.location ? `<div class="detail-item"><i class="fas fa-map-marker-alt"></i> <span>${escapeHtml(user.location)}</span></div>` : ''}
-          ${user.relationship ? `<div class="detail-item"><i class="fas fa-heart"></i> <span>${escapeHtml(user.relationship)}</span></div>` : ''}
-        </div>
-        ` : ''}
+  try {
+    const [suggestions, allUsers] = await Promise.all([
+      apiFetch('/api/users/suggestions').catch(() => []),
+      apiFetch('/api/users/all?page=1').catch(() => [])
+    ]);
 
-        ${broadcastHtml}
-
-        <div id="profile-posts" class="profile-posts">
-          ${posts.length ? posts.map(p => renderPost(p)).join('') : '<div class="empty-state">No posts yet.</div>'}
-        </div>
-
-        ${isOwn && suggestions.length > 0 ? `
-        <h4 style="margin:16px 4px 6px; font-size:0.95rem; color:var(--text-secondary);">Suggested People</h4>
+    const sugBox = document.getElementById('suggestions-container');
+    if (sugBox && suggestions.length) {
+      sugBox.innerHTML = `
+        <p style="font-size:0.84rem;color:var(--text-secondary);margin-bottom:6px;padding-left:4px;">Suggested for you</p>
         <div class="suggestions-row">
-          ${suggestions.map(s => `
-            <div class="suggestion-item" onclick="openProfile('${s._id}')">
-              ${s.profilePic
-                ? `<img src="${s.profilePic}" loading="lazy">`
-                : `<div class="default-avatar" style="width:58px;height:58px;margin:0 auto;">${escapeHtml(s.name.charAt(0).toUpperCase())}</div>`}
-              <span>${escapeHtml(s.username)}</span>
+          ${suggestions.map(u => `
+            <div class="suggestion-item" onclick="loadProfile('${u._id}')">
+              ${getAvatarHtml(u, 56)}
+              <span>${escapeHtml(u.name)}</span>
             </div>
           `).join('')}
         </div>
-        ` : ''}
+      `;
+    }
+    renderUserSearchResults(allUsers || []);
+  } catch (err) {
+    document.getElementById('search-results').innerHTML = `<div class="empty-state">${escapeHtml(err.message)}</div>`;
+  }
+}
+
+async function runUserSearch(q) {
+  const container = document.getElementById('search-results');
+  if (!container) return;
+  try {
+    const users = q
+      ? await apiFetch(`/api/users/search?q=${encodeURIComponent(q)}`)
+      : await apiFetch('/api/users/all?page=1');
+    renderUserSearchResults(users || []);
+  } catch (err) {
+    container.innerHTML = `<div class="empty-state">${escapeHtml(err.message)}</div>`;
+  }
+}
+
+function renderUserSearchResults(users) {
+  const container = document.getElementById('search-results');
+  if (!container) return;
+  if (!users.length) {
+    container.innerHTML = '<div class="empty-state">No users found.</div>';
+    return;
+  }
+  container.innerHTML = users.map(u => `
+    <div class="user-item" onclick="loadProfile('${u._id}')">
+      ${getAvatarHtml(u, 48)}
+      <div class="user-info">
+        <h4>${escapeHtml(u.name)} ${renderBadges(u)}</h4>
+        <p>@${escapeHtml(u.username)} · ${escapeHtml(u.ssn || '')}</p>
+      </div>
+      <div class="user-item-actions" onclick="event.stopPropagation()">
+        <button type="button" class="btn-secondary" style="padding:7px 12px;font-size:0.78rem;" onclick="toggleFollowUserItem('${u._id}', this)">
+          ${u.isFollowing ? 'Following' : 'Follow'}
+        </button>
+        <button type="button" class="btn-primary chat-btn" onclick="openPrivateChat(${escapeHtml(JSON.stringify({ _id: u._id, name: u.name, username: u.username, profilePic: u.profilePic, verified: u.verified, ownerBadge: u.ownerBadge }))})">
+          <i class="fas fa-comment"></i>
+        </button>
+      </div>
+    </div>
+  `).join('');
+}
+
+async function toggleFollowUserItem(userId, btn) {
+  const isFollowing = btn.textContent.trim() === 'Following';
+  try {
+    await apiFetch(`/api/follow/${userId}`, { method: isFollowing ? 'DELETE' : 'POST' });
+    btn.textContent = isFollowing ? 'Follow' : 'Following';
+  } catch (err) {
+    showToast(err.message, 'error');
+  }
+}
+
+// ========== PROFILE VIEW (COVER BANNER, PRIVATE LOCK, OWNER POWERS) ==========
+async function openProfileByUsername(username) {
+  if (!username) return;
+  await loadProfile(username);
+}
+
+async function loadProfile(identifier) {
+  const area = document.getElementById('content-area');
+  area.innerHTML = renderSkeletons(2);
+  try {
+    const user = await apiFetch(`/api/users/${encodeURIComponent(identifier)}`);
+    const isOwn = String(user._id) === String(currentUser._id);
+    if (isOwn) currentUser = { ...currentUser, ...user };
+    else apiFetch(`/api/users/${user._id}/view`, { method: 'POST' }).catch(() => {});
+
+    const isLockedForMe = Boolean(user.isPrivate && !isOwn && !user.isFollowing && !isOwner());
+    const posts = isLockedForMe ? [] : await apiFetch(`/api/posts/user/${user._id}`).catch(() => []);
+
+    const coverStyle = user.coverBanner
+      ? `style="background-image:url('${escapeHtml(user.coverBanner)}')"`
+      : '';
+
+    const detailRows = [
+      user.bio ? `<div class="detail-item"><i class="fas fa-quote-left"></i><span>${escapeHtml(user.bio)}</span></div>` : '',
+      user.work ? `<div class="detail-item"><i class="fas fa-briefcase"></i><span>${escapeHtml(user.work)}</span></div>` : '',
+      user.education ? `<div class="detail-item"><i class="fas fa-graduation-cap"></i><span>${escapeHtml(user.education)}</span></div>` : '',
+      user.location ? `<div class="detail-item"><i class="fas fa-map-marker-alt"></i><span>${escapeHtml(user.location)}</span></div>` : '',
+      user.relationship ? `<div class="detail-item"><i class="fas fa-heart"></i><span>${escapeHtml(user.relationship)}</span></div>` : ''
+    ].filter(Boolean).join('');
+
+    const ownerQuickBar = isOwner() && !isOwn ? `
+      <div class="owner-quick-bar">
+        <button type="button" class="btn-secondary" style="padding:7px 14px;font-size:0.8rem;" onclick="ownerToggleVerify('${user._id}', ${!user.verified}, true)">
+          <i class="fas fa-check-circle" style="color:#0095F6;"></i> ${user.verified ? 'Remove Blue Tick' : 'Give Blue Tick'}
+        </button>
+        <button type="button" class="btn-danger" style="width:auto;padding:7px 14px;font-size:0.8rem;" onclick="ownerDeleteUser('${user._id}', '${escapeHtml(user.username)}', true)">
+          <i class="fas fa-user-slash"></i> Delete Account
+        </button>
+      </div>
+    ` : '';
+
+    const broadcastCard = isOwn && isOwner() ? `
+      <div class="user-item" style="margin-bottom:14px;" onclick="openOwnerPanel()">
+        <div class="default-avatar" style="width:48px;height:48px;font-size:20px;background:linear-gradient(135deg,#0095F6,#6366f1);">S</div>
+        <div class="user-info">
+          <h4>Swarg Social ${getVerifiedBadgeSvg()}</h4>
+          <p>Owner Pro Panel · Broadcast, Blue Tick &amp; AI Testing</p>
+        </div>
+        <i class="fas fa-crown" style="color:#facc15;font-size:1.2rem;"></i>
+      </div>
+    ` : '';
+
+    area.innerHTML = `
+      <div class="profile-card-wrap">
+        <div class="profile-cover" ${coverStyle}></div>
+        ${isOwn ? `<div class="settings-icon" onclick="document.getElementById('settings-modal').classList.add('active')" title="Settings"><i class="fas fa-cog"></i></div>` : ''}
+        <div class="profile-header">
+          ${getAvatarHtml(user, 88, 'profile-avatar')}
+          <h2 style="margin-top:10px;display:flex;align-items:center;justify-content:center;gap:5px;flex-wrap:wrap;">
+            ${escapeHtml(user.name)} ${renderBadges(user)}
+          </h2>
+          <p style="color:var(--text-secondary);font-size:0.9rem;margin-top:2px;">
+            @${escapeHtml(user.username)} ${user.isPrivate ? '<i class="fas fa-lock" title="Private Account" style="font-size:0.78rem;margin-left:4px;"></i>' : ''}
+          </p>
+          <p style="color:var(--text-secondary);font-size:0.82rem;margin-top:4px;">Swarg SSN: ${escapeHtml(user.ssn || '')}</p>
+
+          <div class="profile-stats">
+            <div class="stat" onclick="openFollowersModal('${user._id}')">
+              <div class="stat-number" id="profile-followers-count">${user.followersCount || 0}</div>
+              <div class="stat-label">Followers</div>
+            </div>
+            <div class="stat" onclick="openFollowingModal('${user._id}')">
+              <div class="stat-number">${user.followingCount || 0}</div>
+              <div class="stat-label">Following</div>
+            </div>
+            <div class="stat">
+              <div class="stat-number">${user.postsCount || posts.length}</div>
+              <div class="stat-label">Posts</div>
+            </div>
+          </div>
+
+          <div style="display:flex;gap:10px;margin-top:14px;flex-wrap:wrap;justify-content:center;">
+            ${isOwn
+              ? `<button type="button" class="btn-secondary" onclick="openEditProfileModal()"><i class="fas fa-pen"></i> Edit Profile</button>`
+              : `
+                <button type="button" class="${user.isFollowing ? 'btn-secondary' : 'btn-primary'}" id="profile-follow-btn" onclick="toggleProfileFollow('${user._id}')">
+                  ${user.isFollowing ? 'Following' : 'Follow'}
+                </button>
+                <button type="button" class="btn-secondary" onclick="openPrivateChat(${escapeHtml(JSON.stringify({ _id: user._id, name: user.name, username: user.username, profilePic: user.profilePic, verified: user.verified, ownerBadge: user.ownerBadge }))})">
+                  <i class="fas fa-comment"></i> Message
+                </button>
+              `
+            }
+          </div>
+          ${ownerQuickBar}
+        </div>
+      </div>
+
+      ${detailRows ? `<div class="profile-details">${detailRows}</div>` : ''}
+      ${broadcastCard}
+
+      <div id="profile-posts">
+        ${isLockedForMe
+          ? `<div class="private-lock-card"><i class="fas fa-lock"></i><h3>This Account is Private</h3><p style="color:var(--text-secondary);font-size:0.88rem;margin-top:6px;">Follow @${escapeHtml(user.username)} to see their posts and updates.</p></div>`
+          : (posts.length ? posts.map(renderPostCard).join('') : '<div class="empty-state">No posts yet.</div>')
+        }
       </div>
     `;
-    contentArea.innerHTML = profileHtml;
-    attachPostListeners(contentArea);
+  } catch (err) {
+    area.innerHTML = `<div class="empty-state">${escapeHtml(err.message)}</div>`;
+  }
+}
 
-    if (!isOwn) {
-      document.querySelector('#profile-view .follow-btn')?.addEventListener('click', async (e) => {
-        await toggleFollow(userId, e.currentTarget);
-      });
-      document.querySelector('#profile-view .add-contact-btn')?.addEventListener('click', () => {
-        document.getElementById('contact-identifier').value = user.username;
-        document.getElementById('add-contact-modal').classList.add('active');
-      });
-    }
-
-    document.getElementById('followers-stat')?.addEventListener('click', () => showFollowList(userId, 'followers'));
-    document.getElementById('following-stat')?.addEventListener('click', () => showFollowList(userId, 'following'));
+async function toggleProfileFollow(userId) {
+  const btn = document.getElementById('profile-follow-btn');
+  if (!btn) return;
+  const isFollowing = btn.textContent.trim() === 'Following';
+  try {
+    await apiFetch(`/api/follow/${userId}`, { method: isFollowing ? 'DELETE' : 'POST' });
+    loadProfile(userId);
   } catch (err) {
     showToast(err.message, 'error');
   }
 }
 
-// Optimistic Follow
-async function toggleFollow(userId, btn) {
-  if (pendingFollows.has(userId)) return;
-  pendingFollows.add(userId);
-
-  const wasFollowing = btn.textContent.trim() === 'Unfollow';
-  const nextFollowing = !wasFollowing;
-  btn.textContent = nextFollowing ? 'Unfollow' : 'Follow';
-
-  const stat = document.querySelector('#followers-stat .stat-number');
-  const prevStat = stat ? parseInt(stat.textContent, 10) : null;
-  if (stat) stat.textContent = Math.max(0, prevStat + (nextFollowing ? 1 : -1));
-
+async function openFollowersModal(userId) {
+  const modal = document.getElementById('followers-modal');
+  const list = document.getElementById('followers-list');
+  list.innerHTML = renderSkeletons(2);
+  modal.classList.add('active');
   try {
-    if (wasFollowing) {
-      await apiRequest(`/api/follow/${userId}`, { method: 'DELETE' });
-    } else {
-      await apiRequest(`/api/follow/${userId}`, { method: 'POST' });
-    }
-    invalidateCache(['feed', 'users']);
-  } catch (err) {
-    btn.textContent = wasFollowing ? 'Unfollow' : 'Follow';
-    if (stat && prevStat !== null) stat.textContent = prevStat;
-    showToast(err.message, 'error');
-  } finally {
-    pendingFollows.delete(userId);
-  }
-}
-
-async function showFollowList(userId, type) {
-  try {
-    const users = await apiRequest(`/api/users/${userId}/${type}`);
-    const modal = document.getElementById(`${type}-modal`);
-    const list = document.getElementById(`${type}-list`);
-    list.innerHTML = users.length === 0
-      ? `<div class="empty-state">No ${type} yet.</div>`
-      : users.map(u => `
-        <div class="user-item" data-user-id="${u._id}">
-          ${u.profilePic
-            ? `<img src="${u.profilePic}" loading="lazy">`
-            : `<div class="default-avatar" style="width:46px;height:46px;">${escapeHtml(u.name.charAt(0).toUpperCase())}</div>`}
-          <div class="user-info">
-            <h4>
-              ${escapeHtml(u.name)}
-              ${u.verified ? '<span class="verified-badge">✓</span>' : ''}
-              ${u.ownerBadge ? '<span class="owner-badge">👑</span>' : ''}
-            </h4>
-            <p>@${escapeHtml(u.username)} · SSN: ${escapeHtml(u.ssn)}</p>
+    const users = await apiFetch(`/api/users/${userId}/followers`);
+    list.innerHTML = users.length
+      ? users.map(u => `
+          <div class="user-item" onclick="document.getElementById('followers-modal').classList.remove('active'); loadProfile('${u._id}')">
+            ${getAvatarHtml(u, 42)}
+            <div class="user-info"><h4>${escapeHtml(u.name)} ${renderBadges(u)}</h4><p>@${escapeHtml(u.username)}</p></div>
           </div>
-          <button type="button" class="btn-secondary view-profile">View</button>
-        </div>
-      `).join('');
-    modal.classList.add('active');
-
-    list.querySelectorAll('.view-profile').forEach(btn => {
-      btn.addEventListener('click', (e) => {
-        const uid = e.target.closest('.user-item').dataset.userId;
-        modal.classList.remove('active');
-        openProfile(uid);
-      });
-    });
+        `).join('')
+      : '<div class="empty-state">No followers yet.</div>';
   } catch (err) {
-    showToast(err.message, 'error');
+    list.innerHTML = `<div class="empty-state">${escapeHtml(err.message)}</div>`;
   }
 }
 
-// Edit profile modal
-let editDpBase64 = '';
+async function openFollowingModal(userId) {
+  const modal = document.getElementById('following-modal');
+  const list = document.getElementById('following-list');
+  list.innerHTML = renderSkeletons(2);
+  modal.classList.add('active');
+  try {
+    const users = await apiFetch(`/api/users/${userId}/following`);
+    list.innerHTML = users.length
+      ? users.map(u => `
+          <div class="user-item" onclick="document.getElementById('following-modal').classList.remove('active'); loadProfile('${u._id}')">
+            ${getAvatarHtml(u, 42)}
+            <div class="user-info"><h4>${escapeHtml(u.name)} ${renderBadges(u)}</h4><p>@${escapeHtml(u.username)}</p></div>
+          </div>
+        `).join('')
+      : '<div class="empty-state">Not following anyone yet.</div>';
+  } catch (err) {
+    list.innerHTML = `<div class="empty-state">${escapeHtml(err.message)}</div>`;
+  }
+}
+
+async function showProfileViews() {
+  const modal = document.getElementById('profile-views-modal');
+  const list = document.getElementById('profile-views-list');
+  list.innerHTML = renderSkeletons(2);
+  modal.classList.add('active');
+  try {
+    const views = await apiFetch('/api/users/me/profile-views');
+    list.innerHTML = views.length
+      ? views.map(v => `
+          <div class="user-item" onclick="document.getElementById('profile-views-modal').classList.remove('active'); loadProfile('${v.viewer._id}')">
+            ${getAvatarHtml(v.viewer, 42)}
+            <div class="user-info">
+              <h4>${escapeHtml(v.viewer.name)} ${renderBadges(v.viewer)}</h4>
+              <p>Viewed ${timeAgo(v.viewedAt)}</p>
+            </div>
+          </div>
+        `).join('')
+      : '<div class="empty-state">No recent profile views yet.</div>';
+  } catch (err) {
+    list.innerHTML = `<div class="empty-state">${escapeHtml(err.message)}</div>`;
+  }
+}
 
 function openEditProfileModal() {
-  const modal = document.getElementById('edit-profile-modal');
-  editDpBase64 = '';
+  pendingEditDp = null;
+  pendingEditCover = null;
+  document.getElementById('edit-profile-pic').src = currentUser.profilePic || 'data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" width="90" height="90"><rect width="90" height="90" fill="%236366f1"/></svg>';
+  document.getElementById('edit-cover-preview').innerHTML = currentUser.coverBanner
+    ? `<img src="${escapeHtml(currentUser.coverBanner)}" style="width:100%;height:70px;object-fit:cover;border-radius:12px;">`
+    : '';
+  document.getElementById('edit-is-private').checked = !!currentUser.isPrivate;
   document.getElementById('edit-name').value = currentUser.name || '';
   document.getElementById('edit-username').value = currentUser.username || '';
   document.getElementById('edit-bio').value = currentUser.bio || '';
@@ -1752,899 +1803,812 @@ function openEditProfileModal() {
   document.getElementById('edit-location').value = currentUser.location || '';
   document.getElementById('edit-relationship').value = currentUser.relationship || '';
   document.getElementById('edit-password').value = '';
-  const pic = document.getElementById('edit-profile-pic');
-  pic.src = currentUser.profilePic || 'data:image/svg+xml,' + encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" width="96" height="96"><rect width="100%" height="100%" fill="#6366f1"/><text x="50%" y="55%" dominant-baseline="middle" text-anchor="middle" fill="#fff" font-size="38" font-family="Inter,sans-serif">${(currentUser.name || '?').charAt(0).toUpperCase()}</text></svg>`);
-  modal.classList.add('active');
+  document.getElementById('delete-password').value = '';
+  document.getElementById('edit-profile-modal').classList.add('active');
 }
 
-async function handleEditDp(e) {
-  const file = e.target.files[0];
-  if (!file) return;
-  try {
-    const compressed = await compressImageFile(file, 600, 0.82);
-    editDpBase64 = compressed;
-    document.getElementById('edit-profile-pic').src = compressed;
-    unsavedChanges = true;
-  } catch (err) {
-    showToast(err.message, 'warning');
-  }
-}
-
-async function saveProfile() {
-  const updates = {};
-  const name = document.getElementById('edit-name').value.trim();
-  if (name && name !== currentUser.name) updates.name = name;
-  const username = document.getElementById('edit-username').value.trim();
-  if (username && username !== currentUser.username) updates.username = username;
-  const bio = document.getElementById('edit-bio').value;
-  if (bio !== (currentUser.bio || '')) updates.bio = bio;
-  const work = document.getElementById('edit-work').value;
-  if (work !== (currentUser.work || '')) updates.work = work;
-  const education = document.getElementById('edit-education').value;
-  if (education !== (currentUser.education || '')) updates.education = education;
-  const location = document.getElementById('edit-location').value;
-  if (location !== (currentUser.location || '')) updates.location = location;
-  const relationship = document.getElementById('edit-relationship').value;
-  if (relationship !== (currentUser.relationship || '')) updates.relationship = relationship;
-  const password = document.getElementById('edit-password').value;
-  if (password) updates.password = password;
-  if (editDpBase64) updates.profilePic = editDpBase64;
+async function saveProfileChanges() {
+  const payload = {
+    name: document.getElementById('edit-name').value.trim(),
+    username: document.getElementById('edit-username').value.trim(),
+    bio: document.getElementById('edit-bio').value.trim(),
+    work: document.getElementById('edit-work').value.trim(),
+    education: document.getElementById('edit-education').value.trim(),
+    location: document.getElementById('edit-location').value.trim(),
+    relationship: document.getElementById('edit-relationship').value,
+    isPrivate: document.getElementById('edit-is-private').checked
+  };
+  const newPass = document.getElementById('edit-password').value;
+  if (newPass) payload.password = newPass;
+  if (pendingEditDp) payload.profilePic = pendingEditDp;
+  if (pendingEditCover) payload.coverBanner = pendingEditCover;
 
   try {
     showLoading();
-    const data = await apiRequest('/api/users/me', {
-      method: 'PUT',
-      body: JSON.stringify(updates)
-    });
-    currentUser = data;
-    setCachedUser(data);
-    document.getElementById('edit-profile-modal').classList.remove('active');
-    unsavedChanges = false;
-    invalidateCache();
-    showToast('Profile updated!', 'success');
-    loadView('profile', currentUser._id);
-  } catch (err) {
-    showToast(err.message, 'error');
-  } finally {
+    const updated = await apiFetch('/api/users/me', { method: 'PUT', body: JSON.stringify(payload) });
+    currentUser = { ...currentUser, ...updated };
     hideLoading();
-  }
-}
-
-async function deleteAccount() {
-  const passwordEl = document.getElementById('delete-password');
-  if (!passwordEl) return showToast('Password field not found', 'error');
-  const password = passwordEl.value;
-  if (!password) return showToast('Enter your password to confirm', 'warning');
-  showPopup('This will permanently delete your account. Are you sure?', 'confirm', async (confirmed) => {
-    if (confirmed) {
-      try {
-        showLoading();
-        await apiRequest('/api/users/me', {
-          method: 'DELETE',
-          body: JSON.stringify({ password })
-        });
-        setToken(null);
-        showToast('Account deleted', 'info');
-        setTimeout(() => window.location.reload(), 1200);
-      } catch (err) {
-        showToast(err.message, 'error');
-      } finally {
-        hideLoading();
-      }
-    }
-  });
-}
-
-// ==================== Chats ====================
-let currentChatTab = 'all';
-
-async function renderChats() {
-  contentArea.innerHTML = `
-    <div class="view active" id="chats-view">
-      <div id="chats-list-container">
-        <div class="chats-header">
-          <h3>Chats</h3>
-          <button type="button" id="new-chat-btn" title="New Chat"><i class="fas fa-plus"></i></button>
-        </div>
-        <div class="chats-tabs">
-          <button type="button" class="chat-tab ${currentChatTab === 'all' ? 'active' : ''}" data-tab="all">All</button>
-          <button type="button" class="chat-tab ${currentChatTab === 'contacts' ? 'active' : ''}" data-tab="contacts">Contacts</button>
-          <button type="button" class="chat-tab ${currentChatTab === 'groups' ? 'active' : ''}" data-tab="groups">Groups</button>
-        </div>
-        <div class="chats-list" id="chats-list">${renderSkeletonCards(3)}</div>
-      </div>
-      <div class="chat-window hidden" id="chat-window">
-        <div class="chat-header">
-          <button type="button" class="btn-icon" id="back-from-chat" aria-label="Back"><i class="fas fa-arrow-left"></i></button>
-          <div id="chat-header-info"></div>
-        </div>
-        <div class="chat-messages" id="chat-messages"></div>
-        <div class="chat-input-area">
-          <input type="text" id="chat-input" placeholder="Type a message...">
-          <button type="button" id="attach-chat-media" class="btn-icon" title="Attach image"><i class="fas fa-image"></i></button>
-          <input type="file" id="chat-media" accept="image/*" hidden>
-          <button type="button" id="send-chat" aria-label="Send message"><i class="fas fa-paper-plane"></i></button>
-        </div>
-      </div>
-    </div>
-  `;
-
-  document.getElementById('new-chat-btn').addEventListener('click', () => {
-    document.getElementById('new-chat-modal').classList.add('active');
-  });
-
-  document.getElementById('back-from-chat').addEventListener('click', () => {
-    document.getElementById('chat-window').classList.add('hidden');
-    document.getElementById('chats-list-container').classList.remove('hidden');
-    currentChatUser = null;
-    currentGroup = null;
-    activeChatId = null;
-    activeGroupId = null;
-    document.body.classList.remove('chat-fullscreen');
-    loadView('chats', null, false);
-  });
-
-  document.querySelectorAll('.chat-tab').forEach(tab => {
-    tab.addEventListener('click', () => {
-      document.querySelectorAll('.chat-tab').forEach(t => t.classList.remove('active'));
-      tab.classList.add('active');
-      currentChatTab = tab.dataset.tab;
-      loadChatListByTab();
-    });
-  });
-
-  document.getElementById('attach-chat-media').addEventListener('click', () => {
-    document.getElementById('chat-media').click();
-  });
-  document.getElementById('chat-media').addEventListener('change', handleChatMedia);
-
-  await loadChatListByTab();
-}
-
-async function loadChatListByTab() {
-  if (currentChatTab === 'all') await loadAllChats();
-  else if (currentChatTab === 'contacts') await loadContactsList();
-  else if (currentChatTab === 'groups') await loadGroupsList();
-}
-
-let chatMediaBase64 = null;
-async function handleChatMedia(e) {
-  const file = e.target.files[0];
-  if (!file) return;
-  try {
-    chatMediaBase64 = await compressImageFile(file, 1000, 0.8);
-    showToast('Image attached — press Send to upload.', 'success');
+    document.getElementById('edit-profile-modal').classList.remove('active');
+    showToast('Profile updated!', 'success');
+    loadProfile(currentUser._id);
   } catch (err) {
-    showToast(err.message, 'warning');
-  }
-}
-
-async function loadAllChats() {
-  try {
-    const [chats, groups] = await Promise.all([
-      apiRequest('/api/chats'),
-      apiRequest('/api/groups')
-    ]);
-
-    const all = [
-      ...chats.map(c => ({ ...c, type: 'chat' })),
-      ...groups.map(g => ({ ...g, type: 'group' }))
-    ];
-    all.sort((a, b) => new Date(b.updatedAt || 0) - new Date(a.updatedAt || 0));
-
-    const list = document.getElementById('chats-list');
-    if (!list) return;
-    if (!all.length) {
-      list.innerHTML = '<div class="empty-state">No conversations yet. Search for a user or tap + to start!</div>';
-      return;
-    }
-
-    list.innerHTML = all.map(item => {
-      if (item.type === 'chat') {
-        const preview = item.lastMessage?.content ? sanitizePreview(item.lastMessage.content) : (item.lastMessage?.media?.length ? '📷 Photo' : 'No messages yet');
-        return `
-          <div class="chat-item" data-chat-id="${item._id}" data-user-id="${item.otherUser?._id || ''}" data-type="chat">
-            ${item.otherUser?.profilePic
-              ? `<img src="${item.otherUser.profilePic}" loading="lazy">`
-              : `<div class="default-avatar" style="width:48px;height:48px;">${escapeHtml(item.otherUser?.name?.charAt(0).toUpperCase() || '?')}</div>`}
-            <div class="chat-info">
-              <div class="chat-name">
-                <span>${escapeHtml(item.otherUser?.name || 'Unknown')}</span>
-                ${item.otherUser?.verified ? '<span class="verified-badge">✓</span>' : ''}
-                ${item.otherUser?.ownerBadge ? '<span class="owner-badge">👑</span>' : ''}
-              </div>
-              <div class="chat-last">${preview}</div>
-            </div>
-            <div class="chat-time">${item.lastMessage ? formatTime(item.lastMessage.createdAt) : ''}</div>
-            ${item.unreadCount ? `<span class="unread-badge">${item.unreadCount}</span>` : ''}
-          </div>
-        `;
-      } else {
-        const preview = item.lastMessage?.content ? sanitizePreview(item.lastMessage.content) : 'No messages yet';
-        return `
-          <div class="chat-item" data-group-id="${item._id}" data-type="group">
-            ${item.dp
-              ? `<img src="${item.dp}" loading="lazy">`
-              : `<div class="default-avatar" style="width:48px;height:48px;">${escapeHtml(item.name.charAt(0).toUpperCase())}</div>`}
-            <div class="chat-info">
-              <div class="chat-name">${escapeHtml(item.name)}</div>
-              <div class="chat-last">${preview}</div>
-            </div>
-            <div class="chat-time">${item.lastMessage ? formatTime(item.lastMessage.createdAt) : ''}</div>
-          </div>
-        `;
-      }
-    }).join('');
-    attachChatItemListeners();
-  } catch (err) {
+    hideLoading();
     showToast(err.message, 'error');
   }
 }
 
-async function loadGroupsList() {
-  try {
-    const groups = await apiRequest('/api/groups');
-    const list = document.getElementById('chats-list');
-    if (!list) return;
-    if (!groups.length) {
-      list.innerHTML = '<div class="empty-state">No groups yet. Tap + to create one!</div>';
-      return;
-    }
-    list.innerHTML = groups.map(g => `
-      <div class="chat-item" data-group-id="${g._id}" data-type="group">
-        ${g.dp
-          ? `<img src="${g.dp}" loading="lazy">`
-          : `<div class="default-avatar" style="width:48px;height:48px;">${escapeHtml(g.name.charAt(0).toUpperCase())}</div>`}
-        <div class="chat-info">
-          <div class="chat-name">${escapeHtml(g.name)}</div>
-          <div class="chat-last">${g.lastMessage?.content ? sanitizePreview(g.lastMessage.content) : 'No messages yet'}</div>
-        </div>
-        <div class="chat-time">${g.lastMessage ? formatTime(g.lastMessage.createdAt) : ''}</div>
-      </div>
-    `).join('');
-    attachChatItemListeners();
-  } catch (err) {
-    showToast(err.message, 'error');
-  }
-}
-
-async function loadContactsList() {
-  try {
-    const contacts = await apiRequest('/api/contacts');
-    const list = document.getElementById('chats-list');
-    if (!list) return;
-    if (!contacts.length) {
-      list.innerHTML = '<div class="empty-state">No contacts saved yet.</div>';
-      return;
-    }
-    list.innerHTML = contacts.map(c => `
-      <div class="chat-item" data-user-id="${c.contact._id}" data-type="contact">
-        ${c.contact.profilePic
-          ? `<img src="${c.contact.profilePic}" loading="lazy">`
-          : `<div class="default-avatar" style="width:48px;height:48px;">${escapeHtml(c.contact.name.charAt(0).toUpperCase())}</div>`}
-        <div class="chat-info">
-          <div class="chat-name">
-            ${escapeHtml(c.nickname || c.contact.name)}
-            ${c.contact.verified ? '<span class="verified-badge">✓</span>' : ''}
-            ${c.contact.ownerBadge ? '<span class="owner-badge">👑</span>' : ''}
-          </div>
-          <div class="chat-last">@${escapeHtml(c.contact.username)}</div>
-        </div>
-        <button type="button" class="btn-secondary message-contact" data-user-id="${c.contact._id}">Message</button>
-      </div>
-    `).join('');
-    list.querySelectorAll('.message-contact').forEach(btn => {
-      btn.addEventListener('click', (e) => {
-        e.stopPropagation();
-        navigateToChat(btn.dataset.userId);
-      });
-    });
-  } catch (err) {
-    showToast(err.message, 'error');
-  }
-}
-
-function attachChatItemListeners() {
-  document.querySelectorAll('.chat-item[data-chat-id]').forEach(item => {
-    item.addEventListener('click', () => openChat(item.dataset.userId, item.dataset.chatId));
-  });
-  document.querySelectorAll('.chat-item[data-group-id]').forEach(item => {
-    item.addEventListener('click', () => openGroup(item.dataset.groupId));
-  });
-}
-
-async function openChat(otherUserId, chatId, addToHistory = true) {
-  if (!otherUserId) return;
-  currentChatUser = otherUserId;
-  currentGroup = null;
-  activeChatId = chatId;
-  activeGroupId = null;
-
-  document.getElementById('chats-list-container')?.classList.add('hidden');
-  document.getElementById('chat-window')?.classList.remove('hidden');
-  document.body.classList.add('chat-fullscreen');
-
-  document.getElementById('chat-messages').innerHTML = renderSkeletonCards(2);
-
-  if (!chatId) {
-    const chats = await apiRequest('/api/chats').catch(() => []);
-    const found = chats.find(c => c.otherUser?._id === otherUserId);
-    activeChatId = found ? found._id : null;
-  }
-
-  const [msgs, otherUser] = await Promise.all([
-    activeChatId ? apiRequest(`/api/chats/${activeChatId}/messages`).catch(() => []) : Promise.resolve([]),
-    apiRequest(`/api/users/${otherUserId}`)
-  ]);
-
-  renderMessages(msgs, 'chat');
-
-  const online = isOnline(otherUserId);
-  document.getElementById('chat-header-info').innerHTML = `
-    <div style="position:relative;display:inline-block;flex-shrink:0;">
-      ${otherUser.profilePic
-        ? `<img src="${otherUser.profilePic}" style="width:38px;height:38px;border-radius:50%;object-fit:cover;">`
-        : `<div class="default-avatar" style="width:38px;height:38px;">${escapeHtml(otherUser.name.charAt(0).toUpperCase())}</div>`}
-      <span data-online-id="${otherUserId}" style="display:${online ? 'block' : 'none'};position:absolute;bottom:0;right:0;width:10px;height:10px;background:#22c55e;border-radius:50%;border:2px solid var(--bg-primary);"></span>
-    </div>
-    <div style="min-width:0;">
-      <strong style="display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">
-        ${escapeHtml(otherUser.name)}
-        ${otherUser.verified ? '<span class="verified-badge">✓</span>' : ''}
-        ${otherUser.ownerBadge ? '<span class="owner-badge">👑</span>' : ''}
-      </strong>
-      <div style="font-size:11px;color:${online ? '#22c55e' : 'var(--text-secondary)'};">${online ? 'Online' : 'Offline'}</div>
-    </div>
-  `;
-  document.getElementById('send-chat').onclick = sendPrivateMessage;
-  document.getElementById('chat-input').onkeydown = (e) => {
-    if (e.key === 'Enter') {
-      e.preventDefault();
-      sendPrivateMessage();
-    }
-  };
-
-  if (addToHistory) pushHistory('chat', otherUserId, activeChatId);
-}
-
-async function openGroup(groupId, addToHistory = true) {
-  if (!groupId) return;
-  currentGroup = groupId;
-  currentChatUser = null;
-  activeGroupId = groupId;
-  activeChatId = null;
-
-  document.getElementById('chats-list-container')?.classList.add('hidden');
-  document.getElementById('chat-window')?.classList.remove('hidden');
-  document.body.classList.add('chat-fullscreen');
-  document.getElementById('chat-messages').innerHTML = renderSkeletonCards(2);
-
-  socket.emit('join group', groupId);
-
-  const [msgs, group] = await Promise.all([
-    apiRequest(`/api/groups/${groupId}/messages`),
-    apiRequest(`/api/groups/${groupId}`)
-  ]);
-  renderMessages(msgs, 'group');
-
-  const isAdmin = (group.admins || []).some(a => (a._id || a) === currentUser._id);
-  document.getElementById('chat-header-info').innerHTML = `
-    ${group.dp
-      ? `<img src="${group.dp}" style="width:38px;height:38px;border-radius:50%;object-fit:cover;">`
-      : `<div class="default-avatar" style="width:38px;height:38px;">${escapeHtml(group.name.charAt(0).toUpperCase())}</div>`}
-    <div>
-      <strong id="group-name-header" style="cursor:pointer;">${escapeHtml(group.name)}</strong>
-      ${isAdmin ? '<span style="font-size:0.75rem; color:var(--text-secondary);"> (Admin)</span>' : ''}
-    </div>
-  `;
-  document.getElementById('group-name-header').onclick = () => loadView('group-info', groupId);
-  document.getElementById('send-chat').onclick = sendGroupMessage;
-  document.getElementById('chat-input').onkeydown = (e) => {
-    if (e.key === 'Enter') {
-      e.preventDefault();
-      sendGroupMessage();
-    }
-  };
-
-  if (addToHistory) pushHistory('group', groupId, null, groupId);
-}
-
-function renderMessages(messages, type) {
-  const container = document.getElementById('chat-messages');
-  if (!container) return;
-  if (!messages.length) {
-    container.innerHTML = '<div class="empty-state">Say hello to start the conversation!</div>';
+async function handleDeleteMyAccount() {
+  const password = document.getElementById('delete-password')?.value || '';
+  if (!password) {
+    showToast('Please enter your password to confirm account deletion.', 'warning');
     return;
   }
-  let lastDate = '';
-  container.innerHTML = messages.map(m => {
-    const isOwn = m.sender._id === currentUser._id;
-    const dateHeader = formatDateHeader(m.createdAt);
-    let headerHtml = '';
-    if (dateHeader !== lastDate) {
-      headerHtml = `<div class="date-separator" style="text-align:center;color:var(--text-secondary);font-size:0.78rem;margin:10px 0;">${dateHeader}</div>`;
-      lastDate = dateHeader;
-    }
-    const timeStr = formatExactTime(m.createdAt);
-    const groupedReactions = {};
-    (m.reactions || []).forEach(r => { groupedReactions[r.emoji] = (groupedReactions[r.emoji] || 0) + 1; });
-    const reactionsHtml = Object.entries(groupedReactions).map(([e, c]) => `<span class="reaction-pill">${e} ${c}</span>`).join('');
+  const ok = await showPopup('Delete Account Permanently', 'This will erase your profile, posts, and messages forever. Continue?', true);
+  if (!ok) return;
+  try {
+    showLoading();
+    await apiFetch('/api/users/me/delete', {
+      method: 'POST',
+      body: JSON.stringify({ password })
+    });
+    hideLoading();
+    showToast('Your account has been permanently deleted.', 'success');
+    logout(true);
+  } catch (err) {
+    hideLoading();
+    showToast(err.message, 'error');
+  }
+}
 
-    return headerHtml + `
-      <div class="message ${isOwn ? 'own' : ''}" data-message-id="${m._id}">
-        ${!isOwn && type === 'group' ? `<div style="font-size:0.78rem; font-weight:600; margin-bottom:3px;">${escapeHtml(m.sender.name)}</div>` : ''}
-        <div>${sanitizePreview(m.content)}</div>
-        ${m.media && m.media.length ? `<img src="${m.media[0].url}" loading="lazy" style="max-width:180px;border-radius:12px;display:block;margin-top:6px;">` : ''}
-        <div class="msg-reactions">${reactionsHtml}</div>
-        <div style="display:flex;align-items:center;gap:6px;margin-top:4px;">
-          <span class="message-time">${timeStr}</span>
-          ${isOwn ? `<span class="message-status">${m.readBy?.length > 1 ? '✓✓' : '✓'}</span>` : ''}
-          <button type="button" onclick="showReactionPicker('${m._id}')" style="background:none;border:none;cursor:pointer;font-size:13px;opacity:0.65;padding:0 2px;">😊</button>
-          ${isOwn ? `<button type="button" onclick="deleteMessage('${m._id}')" style="background:none;border:none;cursor:pointer;color:rgba(255,255,255,0.7);padding:0 2px;" title="Delete"><i class="fas fa-trash" style="font-size:11px;"></i></button>` : ''}
+// ========== OWNER PRO CONTROL PANEL (STRICTLY @amar) ==========
+async function openOwnerPanel() {
+  if (!isOwner()) {
+    showToast('Owner privileges required', 'error');
+    return;
+  }
+  const modal = document.getElementById('owner-panel-modal');
+  const body = document.getElementById('owner-panel-body');
+  body.innerHTML = renderSkeletons(2);
+  modal.classList.add('active');
+
+  try {
+    const data = await apiFetch('/api/admin/overview');
+    ownerUsersCache = data.users || [];
+    body.innerHTML = `
+      <div class="owner-stats-grid">
+        <div class="owner-stat-box"><strong>${data.stats?.totalUsers || 0}</strong><span>Total Users</span></div>
+        <div class="owner-stat-box"><strong>${data.stats?.totalPosts || 0}</strong><span>Total Posts</span></div>
+        <div class="owner-stat-box"><strong>${data.stats?.onlineCount || 0}</strong><span>Online Now</span></div>
+      </div>
+
+      <div class="owner-section">
+        <h4><i class="fas fa-robot" style="color:var(--primary-light);"></i> Secret AI QA Testing Access</h4>
+        <div class="toggle-row" style="margin-bottom:10px;">
+          <div>
+            <strong>AI Testing Mode</strong>
+            <p style="font-size:0.76rem;color:var(--text-secondary);">Allows your AI assistant to test via secret link only</p>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="owner-ai-toggle" ${data.aiTestEnabled ? 'checked' : ''} onchange="ownerToggleAiTest(this.checked)">
+            <span class="slider"></span>
+          </label>
+        </div>
+        <div style="display:flex;gap:8px;">
+          <input type="text" id="owner-ai-url" class="modal-input" style="margin-bottom:0;font-size:0.8rem;" value="${escapeHtml(data.aiTestUrl || '')}" readonly>
+          <button type="button" class="btn-secondary" onclick="copyOwnerAiUrl()"><i class="fas fa-copy"></i></button>
+        </div>
+      </div>
+
+      <div class="owner-section">
+        <h4><i class="fas fa-bullhorn" style="color:#facc15;"></i> Official Swarg Broadcast</h4>
+        <textarea id="owner-broadcast-text" class="modal-textarea" style="min-height:80px;margin-bottom:8px;" placeholder="Send an official announcement to every Swarg Social user..."></textarea>
+        <button type="button" class="btn-primary" style="width:100%;" onclick="sendOwnerBroadcast()">Send Broadcast to All</button>
+      </div>
+
+      <div class="owner-section">
+        <h4><i class="fas fa-users-cog" style="color:var(--secondary);"></i> Manage Accounts (${ownerUsersCache.length})</h4>
+        <input type="text" id="owner-user-filter" class="modal-input" placeholder="Filter users by name or @username..." oninput="renderOwnerUsersList(this.value)">
+        <div id="owner-users-list"></div>
+      </div>
+    `;
+    renderOwnerUsersList('');
+  } catch (err) {
+    body.innerHTML = `<div class="empty-state">${escapeHtml(err.message)}</div>`;
+  }
+}
+
+function renderOwnerUsersList(filterText = '') {
+  const list = document.getElementById('owner-users-list');
+  if (!list) return;
+  const q = filterText.trim().toLowerCase();
+  const filtered = ownerUsersCache.filter(u =>
+    !q || (u.name || '').toLowerCase().includes(q) || (u.username || '').toLowerCase().includes(q)
+  );
+  if (!filtered.length) {
+    list.innerHTML = '<div class="empty-state" style="padding:16px;">No matching users.</div>';
+    return;
+  }
+  list.innerHTML = filtered.map(u => {
+    const isSelf = String(u._id) === String(currentUser._id);
+    return `
+      <div class="user-item" style="margin-bottom:8px;padding:10px;" onclick="document.getElementById('owner-panel-modal').classList.remove('active'); loadProfile('${u._id}')">
+        ${getAvatarHtml(u, 38)}
+        <div class="user-info">
+          <h4 style="font-size:0.88rem;">${escapeHtml(u.name)} ${renderBadges(u)}</h4>
+          <p style="font-size:0.74rem;">@${escapeHtml(u.username)}</p>
+        </div>
+        <div class="user-item-actions" onclick="event.stopPropagation()">
+          <button type="button" class="btn-secondary" style="padding:5px 9px;font-size:0.74rem;" title="Toggle Verified Blue Tick" onclick="ownerToggleVerify('${u._id}', ${!u.verified}, false)">
+            <i class="fas fa-check-circle" style="color:${u.verified ? '#0095F6' : 'var(--text-secondary)'};"></i>
+          </button>
+          ${!isSelf ? `<button type="button" class="delete-post-btn" title="Delete User Account" onclick="ownerDeleteUser('${u._id}', '${escapeHtml(u.username)}', false)"><i class="fas fa-trash"></i></button>` : ''}
         </div>
       </div>
     `;
   }).join('');
-  container.scrollTop = container.scrollHeight;
 }
 
-async function deleteMessage(messageId) {
-  showPopup('Delete this message?', 'confirm', async (confirmed) => {
-    if (confirmed) {
-      try {
-        await apiRequest(`/api/messages/${messageId}`, { method: 'DELETE' });
-        document.querySelector(`.message[data-message-id="${messageId}"]`)?.remove();
-      } catch (err) {
-        showToast(err.message, 'error');
-      }
-    }
-  });
-}
-
-function handleMessageDeleted(data) {
-  document.querySelector(`.message[data-message-id="${data.messageId}"]`)?.remove();
-}
-
-function handleMessageRead(data) {
-  const msgEl = document.querySelector(`.message[data-message-id="${data.messageId}"] .message-status`);
-  if (msgEl) msgEl.textContent = '✓✓';
-}
-
-async function sendPrivateMessage() {
-  const input = document.getElementById('chat-input');
-  const text = input.value.trim();
-  const media = chatMediaBase64 ? [{ url: chatMediaBase64, type: 'image' }] : [];
-  if (!text && media.length === 0) return;
-
-  socket.emit('private message', { to: currentChatUser, content: text, media });
-
-  input.value = '';
-  chatMediaBase64 = null;
-
-  const container = document.getElementById('chat-messages');
-  container.querySelector('.empty-state')?.remove();
-  container.insertAdjacentHTML('beforeend', `
-    <div class="message own">
-      <div>${escapeHtml(text)}</div>
-      ${media.length ? `<img src="${media[0].url}" style="max-width:180px;border-radius:12px;display:block;margin-top:6px;">` : ''}
-      <div style="display:flex;align-items:center;gap:6px;margin-top:4px;">
-        <span class="message-time">${formatExactTime(new Date())}</span>
-        <span class="message-status">✓</span>
-      </div>
-    </div>
-  `);
-  container.scrollTop = container.scrollHeight;
-}
-
-async function sendGroupMessage() {
-  const input = document.getElementById('chat-input');
-  const text = input.value.trim();
-  const media = chatMediaBase64 ? [{ url: chatMediaBase64, type: 'image' }] : [];
-  if (!text && media.length === 0) return;
-
-  socket.emit('group message', { groupId: currentGroup, content: text, media });
-
-  input.value = '';
-  chatMediaBase64 = null;
-
-  const container = document.getElementById('chat-messages');
-  container.querySelector('.empty-state')?.remove();
-  container.insertAdjacentHTML('beforeend', `
-    <div class="message own">
-      <div>${escapeHtml(text)}</div>
-      ${media.length ? `<img src="${media[0].url}" style="max-width:180px;border-radius:12px;display:block;margin-top:6px;">` : ''}
-      <div style="display:flex;align-items:center;gap:6px;margin-top:4px;">
-        <span class="message-time">${formatExactTime(new Date())}</span>
-        <span class="message-status">✓</span>
-      </div>
-    </div>
-  `);
-  container.scrollTop = container.scrollHeight;
-}
-
-function handleIncomingPrivateMessage(data) {
-  if (currentChatUser && data.from === currentChatUser) {
-    const container = document.getElementById('chat-messages');
-    container.querySelector('.empty-state')?.remove();
-    container.insertAdjacentHTML('beforeend', `
-      <div class="message" data-message-id="${data._id || ''}">
-        <div>${sanitizePreview(data.content)}</div>
-        ${data.media && data.media.length ? `<img src="${data.media[0].url}" style="max-width:180px;border-radius:12px;display:block;margin-top:6px;">` : ''}
-        <div style="display:flex;align-items:center;gap:6px;margin-top:4px;">
-          <span class="message-time">${formatExactTime(data.createdAt)}</span>
-        </div>
-      </div>
-    `);
-    container.scrollTop = container.scrollHeight;
-  } else if (document.getElementById('chats-view')?.classList.contains('active') && currentChatTab === 'all') {
-    loadAllChats();
-  }
-}
-
-function handleIncomingGroupMessage(data) {
-  if (currentGroup && data.groupId === currentGroup) {
-    const container = document.getElementById('chat-messages');
-    container.querySelector('.empty-state')?.remove();
-    container.insertAdjacentHTML('beforeend', `
-      <div class="message" data-message-id="${data._id || ''}">
-        <div style="font-size:0.78rem; font-weight:600; margin-bottom:3px;">${escapeHtml(data.fromName)}</div>
-        <div>${sanitizePreview(data.content)}</div>
-        ${data.media && data.media.length ? `<img src="${data.media[0].url}" style="max-width:180px;border-radius:12px;display:block;margin-top:6px;">` : ''}
-        <div style="display:flex;align-items:center;gap:6px;margin-top:4px;">
-          <span class="message-time">${formatExactTime(data.createdAt)}</span>
-        </div>
-      </div>
-    `);
-    container.scrollTop = container.scrollHeight;
-  } else if (document.getElementById('chats-view')?.classList.contains('active') && (currentChatTab === 'all' || currentChatTab === 'groups')) {
-    if (currentChatTab === 'all') loadAllChats();
-    else loadGroupsList();
-  }
-}
-
-// Group info full page
-async function renderGroupInfo(groupId) {
+async function ownerToggleAiTest(enabled) {
   try {
-    const group = await apiRequest(`/api/groups/${groupId}`);
-    const adminIds = (group.admins || []).map(a => (a._id || a).toString());
-    const isAdmin = adminIds.includes(currentUser._id.toString());
-    const isOwner = group.owner._id === currentUser._id;
+    const res = await apiFetch('/api/admin/ai-test-toggle', {
+      method: 'POST',
+      body: JSON.stringify({ enabled })
+    });
+    showToast(`AI Testing Mode turned ${res.aiTestEnabled ? 'ON' : 'OFF'}`, 'success');
+  } catch (err) {
+    showToast(err.message, 'error');
+  }
+}
 
-    let membersHtml = '<h4 style="margin-bottom:10px;">Members</h4>';
-    group.members.forEach(member => {
-      const memberIsAdmin = adminIds.includes(member._id.toString());
-      membersHtml += `
-        <div class="user-item" onclick="openProfile('${member._id}')">
-          ${member.profilePic ? `<img src="${member.profilePic}" loading="lazy">` : `<div class="default-avatar" style="width:42px;height:42px;">${escapeHtml(member.name.charAt(0).toUpperCase())}</div>`}
-          <div class="user-info">
-            <h4>${escapeHtml(member.name)} ${memberIsAdmin ? '(Admin)' : ''}</h4>
-            <p>@${escapeHtml(member.username)}</p>
+function copyOwnerAiUrl() {
+  const val = document.getElementById('owner-ai-url')?.value;
+  if (val) {
+    navigator.clipboard?.writeText(val);
+    showToast('Secret AI Test Link copied!', 'success');
+  }
+}
+
+async function sendOwnerBroadcast() {
+  const input = document.getElementById('owner-broadcast-text');
+  const message = input?.value.trim();
+  if (!message) {
+    showToast('Write a broadcast message first.', 'warning');
+    return;
+  }
+  try {
+    await apiFetch('/api/broadcast', { method: 'POST', body: JSON.stringify({ message }) });
+    input.value = '';
+    showToast('Official broadcast sent to all users!', 'success');
+  } catch (err) {
+    showToast(err.message, 'error');
+  }
+}
+
+async function ownerToggleVerify(userId, verified, fromProfile = false) {
+  try {
+    await apiFetch(`/api/admin/users/${userId}/verify`, {
+      method: 'POST',
+      body: JSON.stringify({ verified })
+    });
+    showToast(verified ? 'Blue Tick granted!' : 'Blue Tick removed', 'success');
+    if (fromProfile) {
+      loadProfile(userId);
+    } else {
+      const target = ownerUsersCache.find(u => String(u._id) === String(userId));
+      if (target) target.verified = verified;
+      renderOwnerUsersList(document.getElementById('owner-user-filter')?.value || '');
+    }
+  } catch (err) {
+    showToast(err.message, 'error');
+  }
+}
+
+async function ownerDeleteUser(userId, username, fromProfile = false) {
+  const ok = await showPopup('Owner Delete Account', `Permanently delete @${username} and all their posts & messages?`, true);
+  if (!ok) return;
+  try {
+    showLoading();
+    await apiFetch(`/api/admin/users/${userId}/delete`, { method: 'POST' });
+    hideLoading();
+    showToast(`@${username} permanently deleted by Owner`, 'success');
+    if (fromProfile) {
+      switchView('search');
+    } else {
+      ownerUsersCache = ownerUsersCache.filter(u => String(u._id) !== String(userId));
+      renderOwnerUsersList(document.getElementById('owner-user-filter')?.value || '');
+    }
+  } catch (err) {
+    hideLoading();
+    showToast(err.message, 'error');
+  }
+}
+
+// ========== CHATS, GROUPS, CONTACTS (MOBILE 100DVH + TYPING) ==========
+function loadChatsView(activeTab = 'chats') {
+  const area = document.getElementById('content-area');
+  area.innerHTML = `
+    <div id="chats-view">
+      <div class="chats-header">
+        <h3>Messages</h3>
+        <button type="button" onclick="document.getElementById('new-chat-modal').classList.add('active')" title="New Chat or Group"><i class="fas fa-plus"></i></button>
+      </div>
+      <div class="chats-tabs">
+        <button type="button" class="chat-tab ${activeTab === 'chats' ? 'active' : ''}" onclick="switchChatTab('chats', this)">Chats</button>
+        <button type="button" class="chat-tab ${activeTab === 'groups' ? 'active' : ''}" onclick="switchChatTab('groups', this)">Groups</button>
+        <button type="button" class="chat-tab ${activeTab === 'contacts' ? 'active' : ''}" onclick="switchChatTab('contacts', this)">Contacts</button>
+      </div>
+      <div id="chats-list-container" class="chats-list">${renderSkeletons(2)}</div>
+    </div>
+  `;
+  if (activeTab === 'chats') loadChatsList();
+  else if (activeTab === 'groups') loadGroupsList();
+  else loadContactsList();
+}
+
+function switchChatTab(tab, btn) {
+  document.querySelectorAll('.chat-tab').forEach(b => b.classList.remove('active'));
+  btn?.classList.add('active');
+  if (tab === 'chats') loadChatsList();
+  else if (tab === 'groups') loadGroupsList();
+  else loadContactsList();
+}
+
+async function loadChatsList() {
+  const container = document.getElementById('chats-list-container');
+  if (!container) return;
+  try {
+    const chats = await apiFetch('/api/chats');
+    unreadChatCount = chats.reduce((s, c) => s + (c.unreadCount || 0), 0);
+    updateBadgeEl('chat-badge', unreadChatCount);
+
+    if (!chats.length) {
+      container.innerHTML = '<div class="empty-state">No conversations yet. Search for someone or tap + to start chatting!</div>';
+      return;
+    }
+    container.innerHTML = chats.filter(c => c.otherUser).map(c => {
+      const u = c.otherUser;
+      const isOnline = onlineUserIds.has(String(u._id));
+      const lastText = c.lastMessage?.content || (c.lastMessage?.media?.length ? '📷 Photo' : 'Start chatting');
+      return `
+        <div class="chat-item" onclick='openPrivateChat(${escapeHtml(JSON.stringify(u))}, "${c._id}")'>
+          <div style="position:relative;">
+            ${getAvatarHtml(u, 48)}
+            ${isOnline ? '<span style="position:absolute;bottom:2px;right:2px;width:11px;height:11px;border-radius:50%;background:#10b981;border:2px solid var(--bg);"></span>' : ''}
           </div>
+          <div class="chat-info">
+            <div class="chat-name">${escapeHtml(u.name)} ${renderBadges(u)}</div>
+            <div class="chat-last">${escapeHtml(lastText)}</div>
+          </div>
+          <div class="chat-time">${timeAgo(c.updatedAt)}</div>
+          ${c.unreadCount > 0 ? `<div class="unread-badge">${c.unreadCount}</div>` : ''}
         </div>
       `;
-    });
+    }).join('');
+  } catch (err) {
+    container.innerHTML = `<div class="empty-state">${escapeHtml(err.message)}</div>`;
+  }
+}
 
-    window._activeGroupInfoObj = group;
-    contentArea.innerHTML = `
-      <div class="view active" id="group-info-view">
-        <div style="display:flex; align-items:center; gap:10px; margin-bottom:16px;">
-          <button type="button" class="btn-icon" onclick="loadView('chats')"><i class="fas fa-arrow-left"></i></button>
-          <h3>Group Info</h3>
+async function loadGroupsList() {
+  const container = document.getElementById('chats-list-container');
+  if (!container) return;
+  try {
+    const groups = await apiFetch('/api/groups');
+    if (!groups.length) {
+      container.innerHTML = '<div class="empty-state">No groups yet. Tap + to create a group!</div>';
+      return;
+    }
+    container.innerHTML = groups.map(g => `
+      <div class="chat-item" onclick='openGroupChat(${escapeHtml(JSON.stringify({ _id: g._id, name: g.name, dp: g.dp, memberCount: (g.members || []).length }))})'>
+        ${g.dp ? `<img src="${escapeHtml(g.dp)}" alt="${escapeHtml(g.name)}">` : `<div class="default-avatar" style="width:48px;height:48px;font-size:18px;">${escapeHtml((g.name || 'G').charAt(0))}</div>`}
+        <div class="chat-info">
+          <div class="chat-name">${escapeHtml(g.name)}</div>
+          <div class="chat-last">${g.lastMessage?.content ? escapeHtml(g.lastMessage.content) : `${(g.members || []).length} members`}</div>
         </div>
-        <div class="glass-card" style="padding:20px; display:flex; align-items:center; gap:15px;">
-          ${group.dp ? `<img src="${group.dp}" style="width:60px;height:60px;border-radius:50%;object-fit:cover;">` : `<div class="default-avatar" style="width:60px;height:60px;">${escapeHtml(group.name.charAt(0).toUpperCase())}</div>`}
-          <div>
-            <h2>${escapeHtml(group.name)}</h2>
-            <p style="color:var(--text-secondary); font-size:0.88rem;">Owner: ${escapeHtml(group.owner.name)}</p>
-            <p style="color:var(--text-secondary); font-size:0.85rem;">${group.members.length} members</p>
-          </div>
-        </div>
-        <div class="glass-card" style="margin-top:16px; padding:15px;">
-          ${membersHtml}
-        </div>
-        ${isAdmin ? `
-          <div style="margin-top:16px; display:flex; gap:10px;">
-            <button type="button" class="btn-primary" style="width:100%;" onclick="openGroupSettings(window._activeGroupInfoObj)">Edit Group</button>
-          </div>
-        ` : ''}
-        ${isOwner ? `
-          <button type="button" class="btn-danger" style="margin-top:10px;" onclick="deleteGroup('${group._id}')">Delete Group</button>
-        ` : ''}
+        <div class="chat-time">${timeAgo(g.updatedAt)}</div>
       </div>
-    `;
+    `).join('');
+  } catch (err) {
+    container.innerHTML = `<div class="empty-state">${escapeHtml(err.message)}</div>`;
+  }
+}
+
+async function loadContactsList() {
+  const container = document.getElementById('chats-list-container');
+  if (!container) return;
+  try {
+    const contacts = await apiFetch('/api/contacts');
+    if (!contacts.length) {
+      container.innerHTML = '<div class="empty-state">No saved contacts. Tap + to add a contact by username or Swarg SSN.</div>';
+      return;
+    }
+    container.innerHTML = contacts.map(c => `
+      <div class="chat-item" onclick='openPrivateChat(${escapeHtml(JSON.stringify(c.contact))})'>
+        ${getAvatarHtml(c.contact, 46)}
+        <div class="chat-info">
+          <div class="chat-name">${escapeHtml(c.nickname || c.contact.name)} ${renderBadges(c.contact)}</div>
+          <div class="chat-last">@${escapeHtml(c.contact.username)} · ${escapeHtml(c.contact.ssn || '')}</div>
+        </div>
+        <button type="button" class="delete-notif-btn" onclick="event.stopPropagation(); deleteContact('${c._id}')"><i class="fas fa-trash"></i></button>
+      </div>
+    `).join('');
+  } catch (err) {
+    container.innerHTML = `<div class="empty-state">${escapeHtml(err.message)}</div>`;
+  }
+}
+
+function openAddContact() {
+  document.getElementById('new-chat-modal').classList.remove('active');
+  document.getElementById('contact-identifier').value = '';
+  document.getElementById('contact-nickname').value = '';
+  document.getElementById('add-contact-modal').classList.add('active');
+}
+
+async function saveNewContact() {
+  const identifier = document.getElementById('contact-identifier').value.trim();
+  const nickname = document.getElementById('contact-nickname').value.trim();
+  if (!identifier) return showToast('Enter a username or Swarg SSN', 'warning');
+  try {
+    await apiFetch('/api/contacts', { method: 'POST', body: JSON.stringify({ identifier, nickname }) });
+    document.getElementById('add-contact-modal').classList.remove('active');
+    showToast('Contact saved!', 'success');
+    loadChatsView('contacts');
   } catch (err) {
     showToast(err.message, 'error');
   }
 }
 
-async function deleteGroup(groupId) {
-  showPopup('Delete this group permanently?', 'confirm', async (confirmed) => {
-    if (confirmed) {
-      try {
-        await apiRequest(`/api/groups/${groupId}`, { method: 'DELETE' });
-        showToast('Group deleted', 'info');
-        loadView('chats');
-      } catch (err) {
-        showToast(err.message, 'error');
-      }
-    }
-  });
+async function deleteContact(contactId) {
+  try {
+    await apiFetch(`/api/contacts/${contactId}`, { method: 'DELETE' });
+    loadContactsList();
+  } catch (err) {
+    showToast(err.message, 'error');
+  }
 }
 
-// Group settings modal
-let currentGroupObj = null;
-let groupDpBase64 = '';
+function openCreateGroup() {
+  document.getElementById('new-chat-modal').classList.remove('active');
+  selectedGroupMembers = [];
+  pendingGroupCreateDp = null;
+  document.getElementById('group-name').value = '';
+  document.getElementById('member-search').value = '';
+  document.getElementById('member-search-results').innerHTML = '';
+  document.getElementById('selected-members').innerHTML = '';
+  document.getElementById('group-dp-create-preview').innerHTML = '';
+  document.getElementById('create-group-modal').classList.add('active');
+}
 
-async function openGroupSettings(group) {
-  currentGroupObj = group;
-  const modal = document.getElementById('group-settings-modal');
-  const details = document.getElementById('group-details');
-  const membersList = document.getElementById('group-members-list');
-  const adminIds = (group.admins || []).map(a => (a._id || a).toString());
-  const isAdmin = adminIds.includes(currentUser._id.toString());
-  const isOwner = group.owner._id === currentUser._id;
+async function searchMembersForGroup(q) {
+  const box = document.getElementById('member-search-results');
+  if (!q) {
+    box.innerHTML = '';
+    return;
+  }
+  try {
+    const users = await apiFetch(`/api/users/search?q=${encodeURIComponent(q)}`);
+    box.innerHTML = users.map(u => `
+      <div class="user-item" style="padding:8px;" onclick='addGroupMemberChip(${escapeHtml(JSON.stringify({ _id: u._id, name: u.name }))})'>
+        ${getAvatarHtml(u, 32)}
+        <div class="user-info"><h4 style="font-size:0.86rem;">${escapeHtml(u.name)}</h4></div>
+      </div>
+    `).join('');
+  } catch {
+    box.innerHTML = '';
+  }
+}
 
-  details.innerHTML = `
-    <p><strong>Group:</strong> ${escapeHtml(group.name)}</p>
-    <p><strong>Owner:</strong> ${escapeHtml(group.owner.name)}</p>
+function addGroupMemberChip(user) {
+  if (selectedGroupMembers.some(m => m._id === user._id)) return;
+  selectedGroupMembers.push(user);
+  renderSelectedGroupMembers();
+}
+
+function removeGroupMemberChip(userId) {
+  selectedGroupMembers = selectedGroupMembers.filter(m => m._id !== userId);
+  renderSelectedGroupMembers();
+}
+
+function renderSelectedGroupMembers() {
+  const box = document.getElementById('selected-members');
+  box.innerHTML = selectedGroupMembers.map(m => `
+    <span class="selected-member-tag">${escapeHtml(m.name)} <i class="fas fa-times" onclick="removeGroupMemberChip('${m._id}')"></i></span>
+  `).join('');
+}
+
+async function createNewGroup() {
+  const name = document.getElementById('group-name').value.trim();
+  if (!name) return showToast('Enter a group name', 'warning');
+  try {
+    showLoading();
+    await apiFetch('/api/groups', {
+      method: 'POST',
+      body: JSON.stringify({
+        name,
+        dp: pendingGroupCreateDp || '',
+        members: selectedGroupMembers.map(m => m._id)
+      })
+    });
+    hideLoading();
+    document.getElementById('create-group-modal').classList.remove('active');
+    showToast('Group created!', 'success');
+    loadChatsView('groups');
+  } catch (err) {
+    hideLoading();
+    showToast(err.message, 'error');
+  }
+}
+
+// ========== Mobile-First Fullscreen Chat Window ==========
+async function openPrivateChat(user, chatId = null) {
+  if (!user || !user._id) return;
+  currentView = 'chats';
+  document.querySelectorAll('.nav-item').forEach(b => b.classList.toggle('active', b.dataset.view === 'chats'));
+  activeChat = { type: 'private', id: user._id, chatId, user };
+  document.body.classList.add('chat-fullscreen');
+
+  const isOnline = onlineUserIds.has(String(user._id));
+  renderChatWindowShell({
+    avatarHtml: getAvatarHtml(user, 38),
+    titleHtml: `${escapeHtml(user.name)} ${renderBadges(user)}`,
+    subtitleText: isOnline ? 'Online' : 'Offline',
+    subtitleColor: isOnline ? '#10b981' : 'var(--text-secondary)',
+    rightBtnHtml: `<button type="button" class="btn-icon" style="margin-left:auto;" onclick="closeActiveChat(); loadProfile('${user._id}')" title="View Profile"><i class="fas fa-user"></i></button>`
+  });
+
+  try {
+    let cid = chatId;
+    if (!cid) {
+      const chats = await apiFetch('/api/chats');
+      const found = chats.find(c => c.otherUser && String(c.otherUser._id) === String(user._id));
+      if (found) cid = found._id;
+    }
+    if (cid) {
+      activeChat.chatId = cid;
+      const messages = await apiFetch(`/api/chats/${cid}/messages`);
+      renderChatMessages(messages || []);
+      refreshUnreadBadges();
+    } else {
+      document.getElementById('chat-messages-box').innerHTML = '<div class="empty-state">Say hello to start the conversation!</div>';
+    }
+  } catch (err) {
+    document.getElementById('chat-messages-box').innerHTML = `<div class="empty-state">${escapeHtml(err.message)}</div>`;
+  }
+}
+
+async function openGroupChat(group) {
+  if (!group || !group._id) return;
+  currentView = 'chats';
+  activeChat = { type: 'group', id: group._id, group };
+  document.body.classList.add('chat-fullscreen');
+  socket?.emit('join group', group._id);
+
+  renderChatWindowShell({
+    avatarHtml: group.dp
+      ? `<img src="${escapeHtml(group.dp)}" style="width:38px;height:38px;border-radius:50%;object-fit:cover;">`
+      : `<div class="default-avatar" style="width:38px;height:38px;font-size:16px;">${escapeHtml((group.name || 'G').charAt(0))}</div>`,
+    titleHtml: escapeHtml(group.name),
+    subtitleText: `${group.memberCount || ''} members`,
+    subtitleColor: 'var(--text-secondary)',
+    rightBtnHtml: `<button type="button" class="btn-icon" style="margin-left:auto;" onclick="openGroupInfo('${group._id}')" title="Group Info"><i class="fas fa-info-circle"></i></button>`
+  });
+
+  try {
+    const messages = await apiFetch(`/api/groups/${group._id}/messages`);
+    renderChatMessages(messages || []);
+  } catch (err) {
+    document.getElementById('chat-messages-box').innerHTML = `<div class="empty-state">${escapeHtml(err.message)}</div>`;
+  }
+}
+
+function renderChatWindowShell({ avatarHtml, titleHtml, subtitleText, subtitleColor, rightBtnHtml }) {
+  const area = document.getElementById('content-area');
+  area.innerHTML = `
+    <div id="chats-view">
+      <div class="chat-window">
+        <div class="chat-header">
+          <button type="button" class="btn-icon" onclick="closeActiveChat()" aria-label="Back"><i class="fas fa-arrow-left"></i></button>
+          <div id="chat-header-info">
+            ${avatarHtml}
+            <div style="min-width:0;">
+              <div style="font-weight:600;display:flex;align-items:center;gap:4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${titleHtml}</div>
+              <div id="chat-status-subtitle" style="font-size:0.75rem;color:${subtitleColor};">${escapeHtml(subtitleText)}</div>
+            </div>
+          </div>
+          ${rightBtnHtml || ''}
+        </div>
+
+        <div class="chat-messages" id="chat-messages-box">${renderSkeletons(2)}</div>
+        <div class="typing-indicator hidden" id="chat-typing-indicator"></div>
+
+        <div class="chat-input-area">
+          <input type="file" id="chat-media-input" accept="image/*" hidden onchange="sendChatImage(event)">
+          <input type="text" id="chat-text-input" placeholder="Type a message..." autocomplete="off">
+          <button type="button" class="btn-icon" onclick="document.getElementById('chat-media-input').click()" title="Send Image"><i class="fas fa-image"></i></button>
+          <button type="button" id="send-chat" onclick="sendChatMessage()" aria-label="Send"><i class="fas fa-paper-plane"></i></button>
+        </div>
+      </div>
+    </div>
   `;
 
-  document.getElementById('group-name-edit').value = group.name;
-  document.getElementById('group-dp-preview').innerHTML = group.dp ? `<img src="${group.dp}" width="50">` : '';
-
-  membersList.innerHTML = '<h4 style="margin-bottom:8px;">Members</h4>';
-  group.members.forEach(member => {
-    const memberIsAdmin = adminIds.includes(member._id.toString());
-    membersList.innerHTML += `
-      <div class="user-item">
-        ${member.profilePic ? `<img src="${member.profilePic}" style="width:34px;height:34px;">` : `<div class="default-avatar" style="width:34px;height:34px;">${escapeHtml(member.name.charAt(0).toUpperCase())}</div>`}
-        <span style="flex:1;">${escapeHtml(member.name)} ${memberIsAdmin ? '(Admin)' : ''}</span>
-        ${isAdmin && member._id !== currentUser._id ? `
-          <button type="button" class="btn-secondary promote-admin" style="padding:5px 10px;font-size:0.75rem;" data-user-id="${member._id}">Admin</button>
-          <button type="button" class="btn-danger remove-member" style="width:auto;padding:5px 10px;font-size:0.75rem;" data-user-id="${member._id}">Remove</button>
-        ` : ''}
-        ${isOwner && memberIsAdmin && member._id !== currentUser._id ? `
-          <button type="button" class="btn-secondary demote-admin" style="padding:5px 10px;font-size:0.75rem;" data-user-id="${member._id}">Demote</button>
-        ` : ''}
-      </div>
-    `;
+  const input = document.getElementById('chat-text-input');
+  input?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      sendChatMessage();
+    }
   });
-
-  if (isOwner) {
-    membersList.innerHTML += `<button type="button" class="btn-danger" id="delete-group" style="margin-top:10px;">Delete Group</button>`;
-  }
-
-  modal.classList.add('active');
-
-  document.querySelectorAll('.promote-admin').forEach(btn => {
-    btn.addEventListener('click', async () => {
-      try {
-        await apiRequest(`/api/groups/${group._id}/admins`, {
-          method: 'POST',
-          body: JSON.stringify({ userId: btn.dataset.userId })
-        });
-        showToast('User promoted to admin', 'success');
-        modal.classList.remove('active');
-        openGroup(group._id, false);
-      } catch (err) {
-        showToast(err.message, 'error');
-      }
-    });
-  });
-
-  document.querySelectorAll('.demote-admin').forEach(btn => {
-    btn.addEventListener('click', async () => {
-      try {
-        await apiRequest(`/api/groups/${group._id}/admins/${btn.dataset.userId}`, { method: 'DELETE' });
-        showToast('Admin demoted', 'info');
-        modal.classList.remove('active');
-        openGroup(group._id, false);
-      } catch (err) {
-        showToast(err.message, 'error');
-      }
-    });
-  });
-
-  document.querySelectorAll('.remove-member').forEach(btn => {
-    btn.addEventListener('click', async () => {
-      const reason = prompt('Enter reason for removal (optional):');
-      if (reason === null) return;
-      try {
-        await apiRequest(`/api/groups/${group._id}/members/${btn.dataset.userId}`, {
-          method: 'DELETE',
-          body: JSON.stringify({ reason })
-        });
-        showToast('Member removed', 'info');
-        modal.classList.remove('active');
-        openGroup(group._id, false);
-      } catch (err) {
-        showToast(err.message, 'error');
-      }
-    });
-  });
-
-  document.getElementById('delete-group')?.addEventListener('click', () => {
-    modal.classList.remove('active');
-    deleteGroup(group._id);
-  });
+  input?.addEventListener('input', emitTypingSignal);
 }
 
-async function updateGroup() {
-  const name = document.getElementById('group-name-edit').value.trim();
-  const dp = groupDpBase64;
-  if (!name && !dp) return showToast('No changes to save', 'warning');
+function emitTypingSignal() {
+  if (!socket || !activeChat) return;
+  if (!isCurrentlyTyping) {
+    isCurrentlyTyping = true;
+    if (activeChat.type === 'private') {
+      socket.emit('typing', { to: activeChat.id, name: currentUser.name });
+    } else {
+      socket.emit('typing', { groupId: activeChat.id, name: currentUser.name });
+    }
+  }
+  clearTimeout(typingTimeout);
+  typingTimeout = setTimeout(() => {
+    stopTypingSignal();
+  }, 1800);
+}
+
+function stopTypingSignal() {
+  if (!socket || !activeChat || !isCurrentlyTyping) return;
+  isCurrentlyTyping = false;
+  if (activeChat.type === 'private') {
+    socket.emit('stop typing', { to: activeChat.id });
+  } else {
+    socket.emit('stop typing', { groupId: activeChat.id });
+  }
+}
+
+function showTypingIndicator(text) {
+  const el = document.getElementById('chat-typing-indicator');
+  if (!el) return;
+  el.textContent = text;
+  el.classList.remove('hidden');
+}
+
+function hideTypingIndicator() {
+  const el = document.getElementById('chat-typing-indicator');
+  if (!el) return;
+  el.textContent = '';
+  el.classList.add('hidden');
+}
+
+function refreshActiveChatStatus() {
+  if (!activeChat || activeChat.type !== 'private') return;
+  const sub = document.getElementById('chat-status-subtitle');
+  if (!sub) return;
+  const isOnline = onlineUserIds.has(String(activeChat.id));
+  sub.textContent = isOnline ? 'Online' : 'Offline';
+  sub.style.color = isOnline ? '#10b981' : 'var(--text-secondary)';
+}
+
+function closeActiveChat(skipReload = false) {
+  stopTypingSignal();
+  if (activeChat?.type === 'group') {
+    socket?.emit('leave group', activeChat.id);
+  }
+  activeChat = null;
+  document.body.classList.remove('chat-fullscreen');
+  if (!skipReload) loadChatsView('chats');
+}
+
+function renderChatMessages(messages) {
+  const box = document.getElementById('chat-messages-box');
+  if (!box) return;
+  if (!messages.length) {
+    box.innerHTML = '<div class="empty-state">No messages yet. Say hi!</div>';
+    return;
+  }
+  box.innerHTML = '';
+  let lastDate = '';
+  messages.forEach(m => {
+    const dayStr = new Date(m.createdAt).toLocaleDateString(undefined, { day: '2-digit', month: 'short', year: 'numeric' });
+    if (dayStr !== lastDate) {
+      lastDate = dayStr;
+      box.insertAdjacentHTML('beforeend', `<div style="text-align:center;font-size:0.74rem;color:var(--text-secondary);margin:8px 0;">${escapeHtml(dayStr)}</div>`);
+    }
+    appendMessageToChat(m, false);
+  });
+  box.scrollTop = box.scrollHeight;
+}
+
+function appendMessageToChat(m, scroll = true) {
+  const box = document.getElementById('chat-messages-box');
+  if (!box) return;
+  const empty = box.querySelector('.empty-state');
+  if (empty) empty.remove();
+
+  const isOwn = String(m.sender?._id || m.sender) === String(currentUser._id);
+  const canDelete = isOwn || isOwner();
+  const isRead = Array.isArray(m.readBy) && m.readBy.length > 1;
+  const mediaHtml = (m.media || []).map(item => `<img src="${escapeHtml(item.url)}" style="max-width:100%;max-height:240px;border-radius:12px;margin-top:4px;display:block;">`).join('');
+
+  const div = document.createElement('div');
+  div.className = `message ${isOwn ? 'own' : ''}`;
+  if (m._id) div.dataset.id = m._id;
+  if (m._pending) div.dataset.pending = 'true';
+
+  div.innerHTML = `
+    ${activeChat?.type === 'group' && !isOwn ? `<div style="font-size:0.72rem;font-weight:600;color:var(--primary-light);margin-bottom:2px;">${escapeHtml(m.sender?.name || 'Member')}</div>` : ''}
+    ${m.content ? `<div>${escapeHtml(m.content)}</div>` : ''}
+    ${mediaHtml}
+    <div style="display:flex;align-items:center;justify-content:flex-end;gap:6px;margin-top:4px;">
+      <span class="message-time">${formatClock(m.createdAt || Date.now())}</span>
+      ${isOwn ? `<span class="message-status" style="${isRead ? 'color:#38bdf8;' : ''}">${isRead ? '✓✓' : '✓'}</span>` : ''}
+      ${m._id ? `<button type="button" style="background:none;border:none;color:inherit;opacity:0.7;cursor:pointer;font-size:0.74rem;" onclick="reactMessagePrompt('${m._id}')">😊</button>` : ''}
+      ${m._id && canDelete ? `<button type="button" style="background:none;border:none;color:inherit;opacity:0.7;cursor:pointer;font-size:0.72rem;" onclick="deleteChatMessage('${m._id}')"><i class="fas fa-trash"></i></button>` : ''}
+    </div>
+    <div class="msg-reactions" id="msg-react-${m._id || ''}">${renderMessageReactionsHtml(m.reactions || [])}</div>
+  `;
+  box.appendChild(div);
+  if (scroll) box.scrollTop = box.scrollHeight;
+}
+
+function renderMessageReactionsHtml(reactions = []) {
+  const counts = {};
+  reactions.forEach(r => {
+    if (r.emoji) counts[r.emoji] = (counts[r.emoji] || 0) + 1;
+  });
+  return Object.entries(counts).map(([emoji, count]) => `<span class="reaction-pill">${emoji}${count > 1 ? ` ${count}` : ''}</span>`).join('');
+}
+
+function updateMessageReactionsDom(messageId, reactions) {
+  const el = document.getElementById(`msg-react-${messageId}`);
+  if (el) el.innerHTML = renderMessageReactionsHtml(reactions);
+}
+
+async function reactMessagePrompt(messageId) {
   try {
-    const updates = {};
-    if (name && name !== currentGroupObj.name) updates.name = name;
-    if (dp) updates.dp = dp;
-    await apiRequest(`/api/groups/${currentGroupObj._id}`, {
-      method: 'PUT',
-      body: JSON.stringify(updates)
+    const res = await apiFetch(`/api/messages/${messageId}/react`, {
+      method: 'POST',
+      body: JSON.stringify({ emoji: '❤️' })
     });
-    showToast('Group updated!', 'success');
-    document.getElementById('group-settings-modal').classList.remove('active');
-    openGroup(currentGroupObj._id, false);
+    updateMessageReactionsDom(messageId, res.reactions || []);
   } catch (err) {
     showToast(err.message, 'error');
   }
 }
 
-document.getElementById('group-dp')?.addEventListener('change', async (e) => {
-  const file = e.target.files[0];
-  if (!file) return;
+async function deleteChatMessage(messageId) {
   try {
-    const compressed = await compressImageFile(file, 600, 0.8);
-    groupDpBase64 = compressed;
-    document.getElementById('group-dp-preview').innerHTML = `<img src="${compressed}" width="50">`;
+    await apiFetch(`/api/messages/${messageId}`, { method: 'DELETE' });
+    document.querySelector(`.message[data-id="${messageId}"]`)?.remove();
   } catch (err) {
-    showToast(err.message, 'warning');
+    showToast(err.message, 'error');
   }
-});
+}
 
-async function generateInviteLink() {
-  if (!currentGroupObj) return;
+function sendChatMessage() {
+  const input = document.getElementById('chat-text-input');
+  const content = input?.value.trim();
+  if (!content || !activeChat || !socket) return;
+  input.value = '';
+  stopTypingSignal();
+
+  appendMessageToChat({
+    _pending: true,
+    sender: currentUser,
+    content,
+    media: [],
+    createdAt: new Date().toISOString()
+  });
+
+  if (activeChat.type === 'private') {
+    socket.emit('private message', { to: activeChat.id, content, media: [] });
+  } else {
+    socket.emit('group message', { groupId: activeChat.id, content, media: [] });
+  }
+}
+
+async function sendChatImage(e) {
+  const file = e.target.files?.[0];
+  if (!file || !activeChat || !socket) return;
   try {
-    const data = await apiRequest(`/api/groups/${currentGroupObj._id}/invite`, { method: 'POST' });
-    document.getElementById('invite-link').value = data.inviteLink;
+    const dataUrl = await compressImageFile(file, 1080, 0.8);
+    appendMessageToChat({
+      _pending: true,
+      sender: currentUser,
+      content: '',
+      media: [{ url: dataUrl, type: 'image' }],
+      createdAt: new Date().toISOString()
+    });
+    if (activeChat.type === 'private') {
+      socket.emit('private message', { to: activeChat.id, content: '', media: [{ url: dataUrl, type: 'image' }] });
+    } else {
+      socket.emit('group message', { groupId: activeChat.id, content: '', media: [{ url: dataUrl, type: 'image' }] });
+    }
+  } catch (err) {
+    showToast(err.message, 'error');
+  }
+  e.target.value = '';
+}
+
+// ========== Group Info & Settings ==========
+async function openGroupInfo(groupId) {
+  currentGroupSettingsId = groupId;
+  try {
+    const group = await apiFetch(`/api/groups/${groupId}`);
+    document.getElementById('group-info-dp').src = group.dp || 'data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" width="60" height="60"><rect width="60" height="60" fill="%236366f1"/></svg>';
+    document.getElementById('group-info-name').textContent = group.name;
+    document.getElementById('group-info-owner').textContent = group.owner?.name || 'Owner';
+    document.getElementById('group-info-member-count').textContent = (group.members || []).length;
+    document.getElementById('group-info-members').innerHTML = (group.members || []).map(m => `
+      <div class="user-item" style="padding:8px;">
+        ${getAvatarHtml(m, 34)}
+        <div class="user-info"><h4 style="font-size:0.88rem;">${escapeHtml(m.name)} ${renderBadges(m)}</h4><p>@${escapeHtml(m.username)}</p></div>
+      </div>
+    `).join('');
+
+    const isAdmin = (group.admins || []).some(a => String(a._id || a) === String(currentUser._id));
+    const adminBox = document.getElementById('group-admin-actions');
+    adminBox.classList.toggle('hidden', !isAdmin);
+    document.getElementById('group-edit-btn').onclick = () => openGroupSettings(group);
+    document.getElementById('group-delete-btn').onclick = () => deleteGroup(group._id);
+    document.getElementById('group-info-modal').classList.add('active');
+  } catch (err) {
+    showToast(err.message, 'error');
+  }
+}
+
+function openGroupSettings(group) {
+  document.getElementById('group-info-modal').classList.remove('active');
+  pendingGroupEditDp = null;
+  document.getElementById('group-name-edit').value = group.name || '';
+  document.getElementById('group-dp-preview').innerHTML = '';
+  document.getElementById('invite-link-container').classList.add('hidden');
+  document.getElementById('group-settings-modal').classList.add('active');
+}
+
+async function updateGroupSettings() {
+  if (!currentGroupSettingsId) return;
+  const name = document.getElementById('group-name-edit').value.trim();
+  try {
+    await apiFetch(`/api/groups/${currentGroupSettingsId}`, {
+      method: 'PUT',
+      body: JSON.stringify({ name, dp: pendingGroupEditDp || '' })
+    });
+    document.getElementById('group-settings-modal').classList.remove('active');
+    showToast('Group updated!', 'success');
+  } catch (err) {
+    showToast(err.message, 'error');
+  }
+}
+
+async function generateGroupInvite() {
+  if (!currentGroupSettingsId) return;
+  try {
+    const res = await apiFetch(`/api/groups/${currentGroupSettingsId}/invite`, { method: 'POST' });
+    document.getElementById('invite-link').value = res.inviteLink || '';
     document.getElementById('invite-link-container').classList.remove('hidden');
   } catch (err) {
     showToast(err.message, 'error');
   }
 }
 
-function copyInviteLink() {
-  const link = document.getElementById('invite-link');
-  link.select();
-  navigator.clipboard.writeText(link.value);
-  showToast('Invite link copied!', 'success');
-}
-
-// Member search for group creation
-async function searchMembers() {
-  const query = document.getElementById('member-search').value.trim();
-  if (query.length < 2) {
-    document.getElementById('member-search-results').innerHTML = '';
-    return;
-  }
+async function deleteGroup(groupId) {
+  const ok = await showPopup('Delete Group', 'Delete this group permanently?', true);
+  if (!ok) return;
   try {
-    const users = await apiRequest(`/api/users/search?q=${encodeURIComponent(query)}`);
-    const resultsDiv = document.getElementById('member-search-results');
-    resultsDiv.innerHTML = users.map(u => `
-      <div class="member-result-item" data-user-id="${u._id}" data-name="${escapeHtml(u.name)}" style="display:flex; align-items:center; gap:10px; padding:6px; cursor:pointer; border-radius:10px;">
-        ${u.profilePic ? `<img src="${u.profilePic}" width="30" height="30" style="border-radius:50%;object-fit:cover;">` : `<div class="default-avatar" style="width:30px;height:30px;">${escapeHtml(u.name.charAt(0).toUpperCase())}</div>`}
-        <span>${escapeHtml(u.name)} (@${escapeHtml(u.username)})</span>
-      </div>
-    `).join('');
-    document.querySelectorAll('.member-result-item').forEach(item => {
-      item.addEventListener('click', () => {
-        const userId = item.dataset.userId;
-        const name = item.dataset.name;
-        if (!window.selectedMembers) window.selectedMembers = [];
-        if (!window.selectedMemberNames) window.selectedMemberNames = {};
-        if (!window.selectedMembers.includes(userId)) {
-          window.selectedMembers.push(userId);
-          window.selectedMemberNames[userId] = name;
-          updateSelectedMembers();
-        }
-        document.getElementById('member-search').value = '';
-        document.getElementById('member-search-results').innerHTML = '';
-      });
-    });
+    await apiFetch(`/api/groups/${groupId}`, { method: 'DELETE' });
+    document.getElementById('group-info-modal').classList.remove('active');
+    closeActiveChat();
+    showToast('Group deleted', 'success');
   } catch (err) {
     showToast(err.message, 'error');
   }
 }
 
-function updateSelectedMembers() {
-  const container = document.getElementById('selected-members');
-  if (!container) return;
-  container.innerHTML = (window.selectedMembers || []).map(id => {
-    const label = (window.selectedMemberNames && window.selectedMemberNames[id]) || id.substring(0, 6);
-    return `<span class="selected-member-tag" data-user-id="${id}">
-      ${escapeHtml(label)} <i class="fas fa-times" onclick="removeSelectedMember('${id}')"></i>
-    </span>`;
-  }).join('');
+// ========== Service Worker & Start ==========
+if ('serviceWorker' in navigator) {
+  navigator.serviceWorker.register('/sw.js').catch(() => {});
 }
 
-window.removeSelectedMember = (userId) => {
-  window.selectedMembers = (window.selectedMembers || []).filter(id => id !== userId);
-  updateSelectedMembers();
-};
-
-// ==================== Navigation Helpers ====================
-async function navigateToChat(userId) {
-  await loadView('chats');
-  setTimeout(() => openChat(userId, null), 120);
-}
-
-function openProfile(userId) {
-  loadView('profile', userId);
-}
-
-window.openProfile = openProfile;
-window.navigateToChat = navigateToChat;
-window.deleteMessage = deleteMessage;
-window.deleteGroup = deleteGroup;
-window.openEditProfileModal = openEditProfileModal;
-window.openGroupSettings = openGroupSettings;
-
-// ===== Reaction Picker =====
-window.showReactionPicker = (messageId) => {
-  document.getElementById('reaction-picker')?.remove();
-  const emojis = ['❤️', '😂', '👍', '😮', '😢', '🔥'];
-  const picker = document.createElement('div');
-  picker.id = 'reaction-picker';
-  picker.style.cssText = 'position:fixed;bottom:84px;left:50%;transform:translateX(-50%);background:var(--bg-secondary);border:1px solid var(--border);border-radius:30px;padding:10px 16px;display:flex;gap:14px;z-index:11000;box-shadow:0 6px 24px rgba(0,0,0,0.5);';
-  picker.innerHTML = emojis.map(e => `<span style="font-size:24px;cursor:pointer;" onclick="sendReaction('${messageId}','${e}')">${e}</span>`).join('');
-  document.body.appendChild(picker);
-  setTimeout(() => picker.remove(), 4000);
-};
-
-window.sendReaction = async (messageId, emoji) => {
-  document.getElementById('reaction-picker')?.remove();
-  try {
-    await apiRequest(`/api/messages/${messageId}/react`, { method: 'POST', body: JSON.stringify({ emoji }) });
-  } catch (e) {
-    showToast(e.message, 'error');
-  }
-};
-
-// ===== Profile Views =====
-window.showProfileViews = async () => {
-  try {
-    const views = await apiRequest('/api/users/me/profile-views');
-    const modal = document.getElementById('profile-views-modal');
-    const list = document.getElementById('profile-views-list');
-    if (!modal) return;
-    list.innerHTML = views.length === 0
-      ? '<div class="empty-state">No profile views yet.</div>'
-      : views.map(v => `
-          <div class="user-item" onclick="openProfile('${v.viewer._id}'); document.getElementById('profile-views-modal').classList.remove('active');">
-            ${v.viewer.profilePic ? `<img src="${v.viewer.profilePic}" style="width:45px;height:45px;border-radius:50%;object-fit:cover;">` : `<div class="default-avatar" style="width:45px;height:45px;">${escapeHtml(v.viewer.name.charAt(0).toUpperCase())}</div>`}
-            <div class="user-info">
-              <h4>${escapeHtml(v.viewer.name)} ${v.viewer.verified ? '<span class="verified-badge">✓</span>' : ''}</h4>
-              <p>@${escapeHtml(v.viewer.username)} · ${formatTime(v.viewedAt)}</p>
-            </div>
-          </div>`).join('');
-    modal.classList.add('active');
-  } catch (e) {
-    showToast(e.message, 'error');
-  }
-};
-
-// ===== Bookmarks =====
-window.loadBookmarks = async () => {
-  try {
-    const posts = await apiRequest('/api/posts/bookmarks');
-    const modal = document.getElementById('bookmarks-modal');
-    const list = document.getElementById('bookmarks-list');
-    if (!modal) return;
-    list.innerHTML = posts.length === 0
-      ? '<div class="empty-state">No saved posts yet.</div>'
-      : posts.map(post => renderPost(post)).join('');
-    modal.classList.add('active');
-    attachPostListeners(list);
-  } catch (e) {
-    showToast(e.message, 'error');
-  }
-};
+document.addEventListener('DOMContentLoaded', initApp);
