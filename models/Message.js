@@ -8,7 +8,10 @@ const messageSchema = new mongoose.Schema({
   media: [{
     url: String,
     publicId: String,
-    type: String
+    type: String,
+    name: String,
+    size: Number,
+    mime: String
   }],
   readBy: [{ type: mongoose.Schema.Types.ObjectId, ref: 'User' }],
   createdAt: { type: Date, default: Date.now }
