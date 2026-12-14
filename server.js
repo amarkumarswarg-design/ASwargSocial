@@ -1435,13 +1435,14 @@ async function attachPostExtras(posts) {
   if (!posts.length) return posts;
   const ids = posts.map(p => p._id);
   const rawDocs = await Post.collection
-    .find({ _id: { $in: ids } }, { projection: { poll: 1, reactions: 1 } })
+    .find({ _id: { $in: ids } }, { projection: { poll: 1, reactions: 1, visibility: 1 } })
     .toArray();
   const extraMap = new Map(rawDocs.map(d => [d._id.toString(), d]));
   posts.forEach(p => {
     const extra = extraMap.get(p._id.toString());
     p.poll = extra?.poll || null;
     p.reactions = extra?.reactions || [];
+    p.visibility = extra?.visibility === 'private' ? 'private' : 'public';
   });
   return posts;
 }
@@ -1468,7 +1469,8 @@ async function notifyMentions(text, fromUser, postId) {
 // ---- Posts (Static routes like /bookmarks BEFORE /:postId!) ----
 app.post('/api/posts', authMiddleware, async (req, res) => {
   try {
-    const { content, media, poll } = req.body;
+    const { content, media, poll, visibility } = req.body;
+    const postVisibility = visibility === 'private' ? 'private' : 'public';
     const cleanContent = (content || '').trim();
     const cleanPollOptions = Array.isArray(poll?.options)
       ? poll.options.map(o => String(o || '').trim()).filter(Boolean).slice(0, 4)
@@ -1506,28 +1508,33 @@ app.post('/api/posts', authMiddleware, async (req, res) => {
         question: (poll?.question || '').trim(),
         options: cleanPollOptions.map(text => ({ text, votes: [] }))
       };
-      await Post.collection.updateOne({ _id: post._id }, { $set: { poll: pollDoc, reactions: [] } });
     }
+    await Post.collection.updateOne(
+      { _id: post._id },
+      { $set: { poll: pollDoc, reactions: [], visibility: postVisibility } }
+    );
 
     await post.populate('user', 'name username profilePic verified ownerBadge');
 
-    // Notify followers & @mentions asynchronously
-    Follow.find({ following: req.user._id }).distinct('follower').then(async (followers) => {
-      if (!followers.length) return;
-      const notifs = followers.map(followerId => ({
-        user: followerId,
-        type: 'post',
-        from: req.user._id,
-        post: post._id,
-        message: `${req.user.name} posted something new`
-      }));
-      const inserted = await Notification.insertMany(notifs);
-      inserted.forEach(n => io.to(n.user.toString()).emit('new notification', { notification: n }));
-    }).catch(() => {});
+    // Only notify followers & @mentions if post is public
+    if (postVisibility === 'public') {
+      Follow.find({ following: req.user._id }).distinct('follower').then(async (followers) => {
+        if (!followers.length) return;
+        const notifs = followers.map(followerId => ({
+          user: followerId,
+          type: 'post',
+          from: req.user._id,
+          post: post._id,
+          message: `${req.user.name} posted something new`
+        }));
+        const inserted = await Notification.insertMany(notifs);
+        inserted.forEach(n => io.to(n.user.toString()).emit('new notification', { notification: n }));
+      }).catch(() => {});
 
-    notifyMentions(cleanContent, req.user, post._id).catch(() => {});
+      notifyMentions(cleanContent, req.user, post._id).catch(() => {});
+    }
 
-    res.status(201).json({ ...post.toObject(), poll: pollDoc, reactions: [] });
+    res.status(201).json({ ...post.toObject(), poll: pollDoc, reactions: [], visibility: postVisibility });
   } catch (err) {
     console.error('Post creation error:', err);
     res.status(500).json({ error: 'Failed to create post' });
@@ -1554,9 +1561,15 @@ app.get('/api/posts/feed', authMiddleware, async (req, res) => {
         .filter(id => id.toString() !== req.user._id.toString() && !followingSet.has(id.toString()));
     }
 
+    const privateOtherDocs = await Post.collection
+      .find({ visibility: 'private', user: { $ne: req.user._id } }, { projection: { _id: 1 } })
+      .toArray();
+    const privateOtherIds = privateOtherDocs.map(d => d._id);
+
     const filter = {};
     if (tag) filter.content = new RegExp('#' + escapeRegex(tag) + '(?:\\b|$)', 'i');
     if (hiddenPrivateIds.length) filter.user = { $nin: hiddenPrivateIds };
+    if (privateOtherIds.length) filter._id = { $nin: privateOtherIds };
 
     const posts = await Post.find(filter)
       .sort({ createdAt: -1 })
@@ -1626,8 +1639,11 @@ app.get('/api/posts/user/:userId', authMiddleware, async (req, res) => {
       .populate('user', 'name username profilePic verified ownerBadge')
       .populate('comments.user', 'name username profilePic verified ownerBadge')
       .lean();
-    const validPosts = posts.filter(p => p.user);
+    let validPosts = posts.filter(p => p.user);
     await attachPostExtras(validPosts);
+    if (!isSelf) {
+      validPosts = validPosts.filter(p => p.visibility !== 'private');
+    }
     res.json(validPosts);
   } catch (err) {
     res.status(500).json({ error: 'Server error' });
@@ -1645,6 +1661,9 @@ app.get('/api/posts/:postId', authMiddleware, async (req, res) => {
       .lean();
     if (!post) return res.status(404).json({ error: 'Not found' });
     await attachPostExtras([post]);
+    if (post.visibility === 'private' && post.user && post.user._id.toString() !== req.user._id.toString()) {
+      return res.status(403).json({ error: 'This post is private' });
+    }
     res.json(post);
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -1666,12 +1685,40 @@ app.put('/api/posts/:postId', authMiddleware, async (req, res) => {
     post.content = content;
     post.updatedAt = Date.now();
     await post.save();
+    let updatedVisibility = undefined;
+    if (req.body.visibility === 'public' || req.body.visibility === 'private') {
+      updatedVisibility = req.body.visibility;
+      await Post.collection.updateOne({ _id: post._id }, { $set: { visibility: updatedVisibility } });
+    }
     await post.populate('user', 'name username profilePic verified ownerBadge');
-    res.json(post);
+    const obj = post.toObject();
+    if (updatedVisibility) obj.visibility = updatedVisibility;
+    res.json(obj);
   } catch (err) {
     res.status(500).json({ error: 'Failed to update post' });
   }
 });
+
+// Toggle / Set Post Visibility (Public <-> Private) anytime after posting
+async function handlePostVisibility(req, res) {
+  try {
+    if (!mongoose.Types.ObjectId.isValid(req.params.postId)) {
+      return res.status(400).json({ error: 'Invalid post ID' });
+    }
+    const post = await Post.findById(req.params.postId);
+    if (!post) return res.status(404).json({ error: 'Post not found' });
+    if (post.user.toString() !== req.user._id.toString()) {
+      return res.status(403).json({ error: 'Only the post author can change visibility' });
+    }
+    const nextVis = req.body?.visibility === 'private' ? 'private' : 'public';
+    await Post.collection.updateOne({ _id: post._id }, { $set: { visibility: nextVis } });
+    res.json({ postId: post._id, visibility: nextVis });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+}
+app.post('/api/posts/:postId/visibility', authMiddleware, handlePostVisibility);
+app.patch('/api/posts/:postId/visibility', authMiddleware, handlePostVisibility);
 
 // Poll Voting
 app.post('/api/posts/:postId/vote', authMiddleware, async (req, res) => {
