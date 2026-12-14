@@ -623,10 +623,12 @@ let localStream = null;
 let activeCallPeerId = null;
 let activeCallType = 'audio';
 let pendingIncomingOffer = null;
+let pendingIceCandidates = [];
 let callTimerInterval = null;
 let callSeconds = 0;
 let isCallMuted = false;
 let isCamOff = false;
+let callFacingMode = 'user';
 let ringtoneInterval = null;
 
 const RTC_CONFIG = {
@@ -652,11 +654,47 @@ function showCallOverlay({ name, avatar, status, isIncoming, isVideo }) {
   document.getElementById('call-peer-name').textContent = name || 'Swarg User';
   document.getElementById('call-status-text').textContent = status || 'Connecting...';
   document.getElementById('call-avatar-box').innerHTML = getAvatarHtml({ name, profilePic: avatar }, 84);
-  document.getElementById('call-accept-btn').classList.toggle('hidden', !isIncoming);
-  document.getElementById('call-cam-btn').classList.toggle('hidden', !isVideo);
-  document.getElementById('remote-video').classList.toggle('hidden', !isVideo);
-  document.getElementById('local-video').classList.toggle('hidden', !isVideo);
+  document.getElementById('call-accept-wrap')?.classList.toggle('hidden', !isIncoming);
+  document.getElementById('call-cam-wrap')?.classList.toggle('hidden', !isVideo);
+  document.getElementById('call-flip-wrap')?.classList.toggle('hidden', !isVideo);
+  document.getElementById('remote-video')?.classList.toggle('hidden', !isVideo);
+  document.getElementById('local-video')?.classList.toggle('hidden', !isVideo);
   overlay.classList.remove('hidden');
+}
+
+function handleIncomingCallOffer(data) {
+  if (!data?.from || !data?.offer) return;
+  if (activeCallPeerId && String(activeCallPeerId) === String(data.from) && pendingIncomingOffer) {
+    return; // Already ringing for this same call
+  }
+  if (activeCallPeerId) {
+    socket?.emit('call:end', { to: data.from, reason: 'busy' });
+    return;
+  }
+  activeCallPeerId = data.from;
+  activeCallType = data.callType || 'audio';
+  pendingIncomingOffer = data;
+  if (Array.isArray(data.iceCandidates) && data.iceCandidates.length) {
+    pendingIceCandidates.push(...data.iceCandidates);
+  }
+  showCallOverlay({
+    name: data.callerName || 'Incoming Call',
+    avatar: data.callerAvatar || '',
+    status: data.callType === 'video' ? 'Incoming Video Call...' : 'Incoming Voice Call...',
+    isIncoming: true,
+    isVideo: data.callType === 'video'
+  });
+  startRingtone();
+}
+
+async function checkPendingIncomingCall() {
+  if (!token || activeCallPeerId) return;
+  try {
+    const res = await apiFetch('/api/calls/pending');
+    if (res?.pending) {
+      handleIncomingCallOffer(res.pending);
+    }
+  } catch {}
 }
 
 function startCallDurationTimer() {
@@ -680,10 +718,20 @@ async function createPeerConnection(peerId) {
     }
   };
   peerConn.ontrack = (e) => {
-    const remoteVid = document.getElementById('remote-video');
-    if (remoteVid && e.streams[0]) {
-      remoteVid.srcObject = e.streams[0];
-      remoteVid.classList.remove('hidden');
+    const stream = e.streams[0];
+    if (!stream) return;
+    const remoteAudio = document.getElementById('remote-audio');
+    if (remoteAudio) {
+      remoteAudio.srcObject = stream;
+      remoteAudio.play().catch(() => {});
+    }
+    if (activeCallType === 'video') {
+      const remoteVid = document.getElementById('remote-video');
+      if (remoteVid) {
+        remoteVid.srcObject = stream;
+        remoteVid.classList.remove('hidden');
+        remoteVid.play().catch(() => {});
+      }
     }
   };
   peerConn.onconnectionstatechange = () => {
@@ -739,17 +787,28 @@ async function acceptIncomingCall() {
   if (!pendingIncomingOffer || !socket) return;
   const { from, offer, callType } = pendingIncomingOffer;
   pendingIncomingOffer = null;
-  document.getElementById('call-accept-btn')?.classList.add('hidden');
+  document.getElementById('call-accept-wrap')?.classList.add('hidden');
   document.getElementById('call-status-text').textContent = 'Connecting...';
   stopRingtone();
   try {
-    localStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: callType === 'video' });
+    localStream = await navigator.mediaDevices.getUserMedia({
+      audio: true,
+      video: callType === 'video' ? { facingMode: callFacingMode } : false
+    });
     const localVid = document.getElementById('local-video');
-    if (localVid && callType === 'video') localVid.srcObject = localStream;
+    if (localVid && callType === 'video') {
+      localVid.srcObject = localStream;
+      localVid.play().catch(() => {});
+    }
 
     const pc = await createPeerConnection(from);
     localStream.getTracks().forEach(t => pc.addTrack(t, localStream));
     await pc.setRemoteDescription(new RTCSessionDescription(offer));
+    // Flush any ICE candidates received while ringing or from lock-screen queue
+    const queued = pendingIceCandidates.splice(0);
+    for (const c of queued) {
+      try { await pc.addIceCandidate(new RTCIceCandidate(c)); } catch {}
+    }
     const answer = await pc.createAnswer();
     await pc.setLocalDescription(answer);
     socket.emit('call:answer', { to: from, answer });
@@ -765,10 +824,12 @@ function toggleCallMute() {
   isCallMuted = !isCallMuted;
   localStream.getAudioTracks().forEach(t => (t.enabled = !isCallMuted));
   const btn = document.getElementById('call-mute-btn');
+  const lbl = document.getElementById('call-mute-label');
   if (btn) {
     btn.classList.toggle('active', isCallMuted);
     btn.innerHTML = `<i class="fas fa-microphone${isCallMuted ? '-slash' : ''}"></i>`;
   }
+  if (lbl) lbl.textContent = isCallMuted ? 'Unmute' : 'Mute';
 }
 
 function toggleCallCamera() {
@@ -776,9 +837,34 @@ function toggleCallCamera() {
   isCamOff = !isCamOff;
   localStream.getVideoTracks().forEach(t => (t.enabled = !isCamOff));
   const btn = document.getElementById('call-cam-btn');
+  const lbl = document.getElementById('call-cam-label');
   if (btn) {
     btn.classList.toggle('active', isCamOff);
     btn.innerHTML = `<i class="fas fa-video${isCamOff ? '-slash' : ''}"></i>`;
+  }
+  if (lbl) lbl.textContent = isCamOff ? 'Cam Off' : 'Camera';
+}
+
+async function switchCallCamera() {
+  if (!localStream || activeCallType !== 'video') return;
+  callFacingMode = callFacingMode === 'user' ? 'environment' : 'user';
+  try {
+    const newStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: callFacingMode }, audio: false });
+    const newTrack = newStream.getVideoTracks()[0];
+    const oldTrack = localStream.getVideoTracks()[0];
+    if (oldTrack) {
+      oldTrack.stop();
+      localStream.removeTrack(oldTrack);
+    }
+    localStream.addTrack(newTrack);
+    const localVid = document.getElementById('local-video');
+    if (localVid) localVid.srcObject = localStream;
+    if (peerConn) {
+      const sender = peerConn.getSenders().find(s => s.track && s.track.kind === 'video');
+      if (sender) await sender.replaceTrack(newTrack);
+    }
+  } catch {
+    showToast('Unable to switch camera.', 'warning');
   }
 }
 
@@ -793,7 +879,12 @@ function cleanupCallState() {
   stopRingtone();
   clearInterval(callTimerInterval);
   pendingIncomingOffer = null;
+  pendingIceCandidates = [];
   activeCallPeerId = null;
+  isCallMuted = false;
+  isCamOff = false;
+  const ra = document.getElementById('remote-audio');
+  if (ra) ra.srcObject = null;
   if (peerConn) {
     try { peerConn.close(); } catch {}
     peerConn = null;
@@ -870,9 +961,11 @@ function connectSocket() {
     } else {
       unreadChatCount += 1;
       updateBadgeEl('chat-badge', unreadChatCount);
-      playNotificationSound();
-      showBrowserSystemNotification(msg.fromName || 'New Message', msg.content || 'Sent an image', `swarg-pm-${msg.from}`);
-      showToast(`💬 ${msg.fromName || 'New message'}: ${msg.content || 'Sent an image'}`, 'info', () => {
+      if (!msg.muted) {
+        playNotificationSound();
+        showBrowserSystemNotification(msg.fromName || 'New Message', msg.content || 'Sent a message', `swarg-pm-${msg.from}`);
+      }
+      if (!msg.muted) showToast(`💬 ${msg.fromName || 'New message'}: ${msg.content || 'Sent a message'}`, 'info', () => {
         openPrivateChat({
           _id: msg.from,
           name: msg.fromName,
@@ -952,43 +1045,46 @@ function connectSocket() {
     updateMessageReactionsDom(messageId, reactions);
   });
 
+  socket.on('connect', () => {
+    checkPendingIncomingCall();
+  });
+
   socket.on('call:offer', (data) => {
-    if (!data?.from || !data?.offer) return;
-    if (activeCallPeerId) {
-      socket.emit('call:end', { to: data.from, reason: 'busy' });
-      return;
-    }
-    activeCallPeerId = data.from;
-    activeCallType = data.callType || 'audio';
-    pendingIncomingOffer = data;
-    showCallOverlay({
-      name: data.callerName || 'Incoming Call',
-      avatar: data.callerAvatar || '',
-      status: data.callType === 'video' ? 'Incoming Video Call...' : 'Incoming Voice Call...',
-      isIncoming: true,
-      isVideo: data.callType === 'video'
-    });
-    startRingtone();
+    handleIncomingCallOffer(data);
   });
 
   socket.on('call:answer', async (data) => {
     if (!peerConn || !data?.answer) return;
     try {
       await peerConn.setRemoteDescription(new RTCSessionDescription(data.answer));
+      const queued = pendingIceCandidates.splice(0);
+      for (const c of queued) {
+        try { await peerConn.addIceCandidate(new RTCIceCandidate(c)); } catch {}
+      }
       startCallDurationTimer();
     } catch {}
   });
 
   socket.on('call:ice', async (data) => {
-    if (!peerConn || !data?.candidate) return;
+    if (!data?.candidate) return;
+    if (!peerConn || !peerConn.remoteDescription) {
+      pendingIceCandidates.push(data.candidate);
+      return;
+    }
     try {
       await peerConn.addIceCandidate(new RTCIceCandidate(data.candidate));
     } catch {}
   });
 
-  socket.on('call:end', () => {
+  socket.on('call:end', (data) => {
     cleanupCallState();
-    showToast('Call ended', 'info');
+    if (data?.reason === 'privacy_blocked') {
+      showToast('This user only allows calls from selected contacts.', 'warning');
+    } else if (data?.reason === 'busy') {
+      showToast('User is busy on another call.', 'info');
+    } else {
+      showToast('Call ended', 'info');
+    }
   });
 }
 
@@ -2940,6 +3036,7 @@ async function openPrivateChat(user, chatId = null) {
       <div style="margin-left:auto;display:flex;align-items:center;gap:2px;">
         <button type="button" class="btn-icon" onclick="startOutgoingCall('audio')" title="Voice Call"><i class="fas fa-phone"></i></button>
         <button type="button" class="btn-icon" onclick="startOutgoingCall('video')" title="Video Call"><i class="fas fa-video"></i></button>
+        <button type="button" class="btn-icon" id="chat-mute-btn" onclick="toggleChatMute()" title="Mute Notifications"><i class="fas fa-bell"></i></button>
         <button type="button" class="btn-icon" id="chat-disappear-btn" onclick="toggleChatDisappearing()" title="24h Disappearing Messages"><i class="fas fa-clock"></i></button>
         <button type="button" class="btn-icon" onclick="cycleChatWallpaper()" title="Chat Wallpaper"><i class="fas fa-image"></i></button>
       </div>
@@ -2948,10 +3045,25 @@ async function openPrivateChat(user, chatId = null) {
 
   try {
     let cid = chatId;
+    let foundChat = null;
     if (!cid) {
       const chats = await apiFetch('/api/chats');
-      const found = chats.find(c => c.otherUser && String(c.otherUser._id) === String(user._id));
-      if (found) cid = found._id;
+      foundChat = chats.find(c => c.otherUser && String(c.otherUser._id) === String(user._id));
+      if (foundChat) cid = foundChat._id;
+    } else {
+      try {
+        const chats = await apiFetch('/api/chats');
+        foundChat = chats.find(c => String(c._id) === String(cid));
+      } catch {}
+    }
+    if (foundChat?.isMuted) {
+      activeChat.isMuted = true;
+      const mBtn = document.getElementById('chat-mute-btn');
+      if (mBtn) {
+        mBtn.innerHTML = '<i class="fas fa-bell-slash"></i>';
+        mBtn.style.color = '#ef4444';
+        mBtn.title = 'Unmute Notifications';
+      }
     }
     if (cid) {
       activeChat.chatId = cid;
@@ -3356,3 +3468,70 @@ if ('serviceWorker' in navigator) {
 }
 
 document.addEventListener('DOMContentLoaded', initApp);
+
+// ========== v6.1 PRO: Chat Mute, Privacy Controls & Lock-Screen Call Resume ==========
+async function toggleChatMute() {
+  if (!activeChat || activeChat.type !== 'private') return;
+  if (!activeChat.chatId) {
+    return showToast('Send a message first to mute this chat.', 'info');
+  }
+  try {
+    const res = await apiFetch(`/api/chats/${activeChat.chatId}/mute`, { method: 'POST', body: JSON.stringify({}) });
+    activeChat.isMuted = !!res.muted;
+    const btn = document.getElementById('chat-mute-btn');
+    if (btn) {
+      btn.innerHTML = `<i class="fas fa-bell${activeChat.isMuted ? '-slash' : ''}"></i>`;
+      btn.style.color = activeChat.isMuted ? '#ef4444' : '';
+      btn.title = activeChat.isMuted ? 'Unmute Notifications' : 'Mute Notifications';
+    }
+    showToast(activeChat.isMuted ? 'Chat notifications muted 🔕' : 'Chat notifications unmuted 🔔', 'info');
+  } catch (err) {
+    showToast(err.message, 'error');
+  }
+}
+
+async function openPrivacySettingsModal() {
+  const modal = document.getElementById('privacy-settings-modal');
+  if (!modal) return;
+  modal.classList.add('active');
+  try {
+    const p = await apiFetch('/api/users/privacy');
+    const cEl = document.getElementById('privacy-calls');
+    const dEl = document.getElementById('privacy-dp');
+    const sEl = document.getElementById('privacy-stories');
+    if (cEl) cEl.value = p.calls || 'everyone';
+    if (dEl) dEl.value = p.dp || 'everyone';
+    if (sEl) sEl.value = p.stories || 'everyone';
+  } catch {}
+}
+
+async function savePrivacySettings() {
+  const calls = document.getElementById('privacy-calls')?.value || 'everyone';
+  const dp = document.getElementById('privacy-dp')?.value || 'everyone';
+  const stories = document.getElementById('privacy-stories')?.value || 'everyone';
+  try {
+    await apiFetch('/api/users/privacy', {
+      method: 'PUT',
+      body: JSON.stringify({ calls, dp, stories })
+    });
+    if (currentUser) currentUser.privacySettings = { calls, dp, stories };
+    document.getElementById('privacy-settings-modal')?.classList.remove('active');
+    showToast('Privacy settings saved!', 'success');
+  } catch (err) {
+    showToast(err.message, 'error');
+  }
+}
+
+if ('serviceWorker' in navigator) {
+  navigator.serviceWorker.addEventListener('message', (event) => {
+    if (event.data && event.data.type === 'SWARG_OPEN_CALL') {
+      checkPendingIncomingCall();
+    }
+  });
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && token) {
+    checkPendingIncomingCall();
+  }
+});

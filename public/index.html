@@ -9,7 +9,7 @@
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.2/css/all.min.css">
   <link href="https://cdnjs.cloudflare.com/ajax/libs/cropperjs/1.5.13/cropper.min.css" rel="stylesheet">
-  <link rel="stylesheet" href="/style.css?v=6.0">
+  <link rel="stylesheet" href="/style.css?v=6.1">
 </head>
 <body>
   <script>
@@ -570,6 +570,9 @@
           <div class="setting-item" onclick="document.getElementById('settings-modal').classList.remove('active'); openEditProfileModal();">
             <i class="fas fa-user"></i> Edit Profile &amp; Privacy
           </div>
+          <div class="setting-item" onclick="document.getElementById('settings-modal').classList.remove('active'); openPrivacySettingsModal();">
+            <i class="fas fa-user-shield"></i> Privacy Controls (Calls, DP, Stories)
+          </div>
           <div class="setting-item" onclick="document.getElementById('settings-modal').classList.remove('active'); loadBookmarks();">
             <i class="fas fa-bookmark"></i> Saved Posts
           </div>
@@ -598,7 +601,7 @@
           <div class="setting-item" onclick="showLegalModal('privacy')">
             <i class="fas fa-shield-alt"></i> Privacy Policy
           </div>
-          <p class="creator-credit">Creator: Amar Kumar · Version 6.0 PRO</p>
+          <p class="creator-credit">Creator: Amar Kumar · Version 6.1 PRO</p>
         </div>
       </div>
     </div>
@@ -613,7 +616,7 @@
         <div class="modal-body legal-text">
           <p><strong>Swarg Social</strong> is a fast, modern social platform created by Amar Kumar.</p>
           <p>Every account gets a virtual <strong>Swarg Social Number (SSN)</strong> (e.g. <code>+1(212)908-XXXX</code>) used purely as a fun in-app ID — it is not a real phone number.</p>
-          <p>Version 6.0 PRO · All rights reserved.</p>
+          <p>Version 6.1 PRO · All rights reserved.</p>
         </div>
       </div>
     </div>
@@ -646,8 +649,47 @@
       </div>
     </div>
 
+    <!-- Privacy Controls Modal (Calls, DP, Stories) -->
+    <div id="privacy-settings-modal" class="modal">
+      <div class="modal-content glass-card">
+        <div class="modal-header">
+          <h3><i class="fas fa-user-shield"></i> Privacy Controls</h3>
+          <button class="close-modal"><i class="fas fa-times"></i></button>
+        </div>
+        <div class="modal-body">
+          <p style="font-size:0.84rem;color:var(--text-secondary);margin-bottom:14px;">Control who can call you or see your Profile Photo and Stories.</p>
+          <div class="privacy-row">
+            <label for="privacy-calls"><i class="fas fa-phone-alt"></i> Who can call me</label>
+            <select id="privacy-calls" class="privacy-select">
+              <option value="everyone">Everyone</option>
+              <option value="contacts">My Contacts</option>
+              <option value="nobody">No one</option>
+            </select>
+          </div>
+          <div class="privacy-row">
+            <label for="privacy-dp"><i class="fas fa-user-circle"></i> Profile Photo (DP)</label>
+            <select id="privacy-dp" class="privacy-select">
+              <option value="everyone">Everyone</option>
+              <option value="contacts">My Contacts</option>
+              <option value="nobody">No one</option>
+            </select>
+          </div>
+          <div class="privacy-row">
+            <label for="privacy-stories"><i class="fas fa-circle-notch"></i> Stories / Status</label>
+            <select id="privacy-stories" class="privacy-select">
+              <option value="everyone">Everyone</option>
+              <option value="contacts">My Contacts</option>
+              <option value="nobody">No one</option>
+            </select>
+          </div>
+          <button type="button" class="btn-primary" style="width:100%;margin-top:16px;" onclick="savePrivacySettings()">Save Privacy Settings</button>
+        </div>
+      </div>
+    </div>
+
     <!-- WebRTC Audio / Video Call Overlay -->
     <div id="call-overlay" class="call-overlay hidden">
+      <audio id="remote-audio" autoplay playsinline></audio>
       <video id="remote-video" class="remote-video hidden" autoplay playsinline></video>
       <video id="local-video" class="local-video hidden" autoplay playsinline muted></video>
       <div class="call-info-card">
@@ -656,16 +698,32 @@
         <p id="call-status-text">Ringing...</p>
       </div>
       <div class="call-controls">
-        <button type="button" id="call-accept-btn" class="call-btn accept hidden" onclick="acceptIncomingCall()" title="Accept"><i class="fas fa-phone"></i></button>
-        <button type="button" id="call-mute-btn" class="call-btn neutral" onclick="toggleCallMute()" title="Mute"><i class="fas fa-microphone"></i></button>
-        <button type="button" id="call-cam-btn" class="call-btn neutral hidden" onclick="toggleCallCamera()" title="Camera"><i class="fas fa-video"></i></button>
-        <button type="button" id="call-end-btn" class="call-btn end" onclick="endActiveCall()" title="End Call"><i class="fas fa-phone-slash"></i></button>
+        <div class="call-btn-wrap hidden" id="call-accept-wrap">
+          <button type="button" id="call-accept-btn" class="call-btn accept" onclick="acceptIncomingCall()" title="Accept"><i class="fas fa-phone"></i></button>
+          <span>Accept</span>
+        </div>
+        <div class="call-btn-wrap" id="call-mute-wrap">
+          <button type="button" id="call-mute-btn" class="call-btn neutral" onclick="toggleCallMute()" title="Mute Mic"><i class="fas fa-microphone"></i></button>
+          <span id="call-mute-label">Mute</span>
+        </div>
+        <div class="call-btn-wrap hidden" id="call-cam-wrap">
+          <button type="button" id="call-cam-btn" class="call-btn neutral" onclick="toggleCallCamera()" title="Camera"><i class="fas fa-video"></i></button>
+          <span id="call-cam-label">Camera</span>
+        </div>
+        <div class="call-btn-wrap hidden" id="call-flip-wrap">
+          <button type="button" id="call-flip-btn" class="call-btn neutral" onclick="switchCallCamera()" title="Flip Camera"><i class="fas fa-sync-alt"></i></button>
+          <span>Flip</span>
+        </div>
+        <div class="call-btn-wrap">
+          <button type="button" id="call-end-btn" class="call-btn end" onclick="endActiveCall()" title="End Call"><i class="fas fa-phone-slash"></i></button>
+          <span>End</span>
+        </div>
       </div>
     </div>
   </div>
 
   <script src="/socket.io/socket.io.js"></script>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/cropperjs/1.5.13/cropper.min.js"></script>
-  <script src="/app.js?v=6.0"></script>
+  <script src="/app.js?v=6.1"></script>
 </body>
 </html>

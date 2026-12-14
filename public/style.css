@@ -1730,3 +1730,47 @@ body.chat-fullscreen .chat-input-area {
 .call-btn.end { background: #ef4444; }
 .call-btn.neutral { background: rgba(255, 255, 255, 0.2); backdrop-filter: blur(8px); }
 .call-btn.neutral.active { background: #6366f1; }
+
+/* v6.1 PRO Privacy Controls & Labeled Call Buttons */
+.privacy-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 0;
+  border-bottom: 1px solid var(--border-color);
+}
+.privacy-row label {
+  font-size: 0.92rem;
+  font-weight: 500;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.privacy-select {
+  background: var(--bg-secondary);
+  color: var(--text-primary);
+  border: 1px solid var(--border-color);
+  border-radius: 10px;
+  padding: 7px 12px;
+  font-size: 0.86rem;
+  outline: none;
+}
+.call-btn-wrap {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+}
+.call-btn-wrap.hidden {
+  display: none !important;
+}
+.call-btn-wrap span {
+  font-size: 0.72rem;
+  color: rgba(255,255,255,0.88);
+  font-weight: 500;
+}
+.call-btn.active {
+  background: #ef4444 !important;
+  color: #fff !important;
+}
