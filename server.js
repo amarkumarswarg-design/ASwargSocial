@@ -2584,23 +2584,119 @@ app.get('/api/chats', authMiddleware, async (req, res) => {
   }
 });
 
+async function storeMediaInMongo(buffer, mime, filename, mediaType) {
+  const col = mongoose.connection.db.collection('chat_media');
+  const doc = {
+    data: buffer,
+    mime: mime || 'application/octet-stream',
+    name: filename || '',
+    type: mediaType || 'file',
+    size: buffer.length,
+    createdAt: new Date()
+  };
+  const ins = await col.insertOne(doc);
+  return {
+    url: `/api/media/${ins.insertedId.toString()}`,
+    publicId: ins.insertedId.toString(),
+    type: mediaType || 'file',
+    name: filename || '',
+    size: buffer.length,
+    mime: doc.mime
+  };
+}
+
+app.get('/api/media/:id', async (req, res) => {
+  try {
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+      return res.status(400).send('Invalid media ID');
+    }
+    const col = mongoose.connection.db.collection('chat_media');
+    const doc = await col.findOne({ _id: new mongoose.Types.ObjectId(req.params.id) });
+    if (!doc || !doc.data) return res.status(404).send('Media not found');
+
+    const buf = Buffer.isBuffer(doc.data) ? doc.data : Buffer.from(doc.data.buffer || doc.data);
+    const total = buf.length;
+    const mime = doc.mime || 'application/octet-stream';
+
+    res.setHeader('Content-Type', mime);
+    res.setHeader('Accept-Ranges', 'bytes');
+    res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+    if (doc.name) {
+      const safeName = String(doc.name).replace(/[^a-zA-Z0-9._ -]/g, '_');
+      res.setHeader('Content-Disposition', `inline; filename="${safeName}"`);
+    }
+
+    const range = req.headers.range;
+    if (range) {
+      const m = range.match(/bytes=(\d*)-(\d*)/);
+      if (m) {
+        const start = m[1] ? parseInt(m[1], 10) : 0;
+        const end = m[2] ? Math.min(parseInt(m[2], 10), total - 1) : total - 1;
+        if (start >= total || start > end) {
+          return res.status(416).setHeader('Content-Range', `bytes */${total}`).end();
+        }
+        res.status(206);
+        res.setHeader('Content-Range', `bytes ${start}-${end}/${total}`);
+        res.setHeader('Content-Length', end - start + 1);
+        return res.end(buf.subarray(start, end + 1));
+      }
+    }
+    res.setHeader('Content-Length', total);
+    res.end(buf);
+  } catch (err) {
+    console.error('Media serve error:', err.message || err);
+    res.status(500).send('Error serving media');
+  }
+});
+
 app.post('/api/chat/upload', authMiddleware, async (req, res) => {
   try {
-    const { dataUrl, type } = req.body || {};
+    const { dataUrl, type, filename } = req.body || {};
     if (!dataUrl || typeof dataUrl !== 'string') {
       return res.status(400).json({ error: 'Missing media payload' });
     }
-    let media = null;
-    if (type === 'audio' || dataUrl.startsWith('data:audio')) {
-      media = await uploadVoiceAudio(dataUrl);
-    } else if (type === 'image' || dataUrl.startsWith('data:image')) {
-      media = await uploadChatImage(dataUrl);
-    } else {
-      return res.status(400).json({ error: 'Unsupported media type' });
+    const match = dataUrl.match(/^data:([^;,]+)(?:;[^,]*)?;base64,(.+)$/i);
+    if (!match) {
+      return res.status(400).json({ error: 'Invalid file format' });
     }
-    if (!media || !media.url) {
-      return res.status(500).json({ error: 'Media upload failed on server' });
+    const mime = match[1].toLowerCase();
+    const buffer = Buffer.from(match[2], 'base64');
+    if (!buffer.length) return res.status(400).json({ error: 'Empty file' });
+    if (buffer.length > 10 * 1024 * 1024) {
+      return res.status(413).json({ error: 'File too large (max 10 MB)' });
     }
+
+    let mediaType = type;
+    if (!mediaType) {
+      if (mime.startsWith('image/')) mediaType = 'image';
+      else if (mime.startsWith('audio/')) mediaType = 'audio';
+      else mediaType = 'file';
+    }
+
+    // For images, try Cloudinary with a fast 6s timeout; otherwise store immediately in MongoDB
+    if (mediaType === 'image' && process.env.CLOUDINARY_CLOUD_NAME && process.env.CLOUDINARY_API_KEY && process.env.CLOUDINARY_API_SECRET) {
+      try {
+        const cld = await new Promise((resolve, reject) => {
+          const timer = setTimeout(() => reject(new Error('Cloudinary timeout')), 6000);
+          const stream = cloudinary.uploader.upload_stream(
+            { folder: 'swarg_social/messages', resource_type: 'image', timeout: 6000 },
+            (err, result) => { clearTimeout(timer); err ? reject(err) : resolve(result); }
+          );
+          stream.end(buffer);
+        });
+        if (cld && cld.secure_url) {
+          return res.json({
+            ok: true,
+            media: { url: cld.secure_url, publicId: cld.public_id || '', type: 'image', name: filename || '', size: buffer.length, mime }
+          });
+        }
+      } catch (cldErr) {
+        console.warn('Cloudinary skipped, using MongoDB media store:', cldErr.message || cldErr);
+      }
+    }
+
+    // Fast, guaranteed MongoDB media store -> tiny /api/media/:id URL (works for Photos, Voice Notes, PDFs, Songs!)
+    const media = await storeMediaInMongo(buffer, mime, filename || '', mediaType);
     res.json({ ok: true, media });
   } catch (err) {
     console.error('Chat HTTP upload error:', err.message || err);
