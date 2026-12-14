@@ -2,14 +2,14 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
   <title>Swarg Social</title>
   <link rel="manifest" href="/manifest.json">
   <meta name="theme-color" content="#6366f1">
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.2/css/all.min.css">
   <link href="https://cdnjs.cloudflare.com/ajax/libs/cropperjs/1.5.13/cropper.min.css" rel="stylesheet">
-  <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/style.css?v=3.1">
 </head>
 <body>
   <div id="app">
@@ -18,26 +18,40 @@
       <div class="spinner"></div>
     </div>
 
+    <!-- Toast Notifications -->
+    <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
     <!-- Auth Container -->
     <div id="auth-container" class="auth-container">
       <div class="auth-card glass-card">
         <h1 class="logo">Swarg Social</h1>
+        <p class="auth-subtitle">Connect, share, and chat in real time</p>
+
         <div class="tabs">
-          <button class="tab-btn active" data-tab="login">Login</button>
-          <button class="tab-btn" data-tab="register">Register</button>
+          <button type="button" class="tab-btn active" data-tab="login">Login</button>
+          <button type="button" class="tab-btn" data-tab="register">Register</button>
         </div>
 
         <form id="login-form" class="auth-form active">
           <div class="input-field">
             <i class="fas fa-user"></i>
-            <input type="text" id="login-identifier" placeholder="Username or SSN" required>
+            <input type="text" id="login-identifier" placeholder="Username or Swarg SSN" autocomplete="username" required>
           </div>
           <div class="input-field">
             <i class="fas fa-lock"></i>
-            <input type="password" id="login-password" placeholder="Password" required>
+            <input type="password" id="login-password" placeholder="Password" autocomplete="current-password" required>
+            <button type="button" class="toggle-password" data-target="login-password" aria-label="Show password">
+              <i class="fas fa-eye"></i>
+            </button>
           </div>
-          <button type="submit" class="btn-primary">Login</button>
+          <p class="input-hint"><i class="fas fa-id-badge"></i> Tip: Swarg SSN is your virtual ID (e.g. +1(212)908-0001), not a real phone number.</p>
+          <button type="submit" class="btn-primary" id="login-submit-btn">Login</button>
           <p id="login-message" class="form-message"></p>
+
+          <div class="auth-divider"><span>or</span></div>
+          <button type="button" id="guest-login-btn" class="btn-guest">
+            <i class="fas fa-robot"></i> Continue as Guest / AI Demo
+          </button>
         </form>
 
         <form id="register-form" class="auth-form">
@@ -47,29 +61,40 @@
           </div>
           <div class="input-field">
             <i class="fas fa-at"></i>
-            <input type="text" id="reg-username" placeholder="Username" required>
+            <input type="text" id="reg-username" placeholder="Username" autocomplete="username" required>
           </div>
           <div class="input-field">
             <i class="fas fa-lock"></i>
-            <input type="password" id="reg-password" placeholder="Password" required>
+            <input type="password" id="reg-password" placeholder="Password" autocomplete="new-password" required>
+            <button type="button" class="toggle-password" data-target="reg-password" aria-label="Show password">
+              <i class="fas fa-eye"></i>
+            </button>
           </div>
           <div class="file-input-group">
-            <label for="reg-dp"><i class="fas fa-camera"></i> Profile Picture (max 100MB)</label>
+            <label for="reg-dp"><i class="fas fa-camera"></i> Profile Picture (max 5MB, auto-compressed)</label>
             <input type="file" id="reg-dp" accept="image/*">
             <div id="dp-preview-container" class="preview-container hidden">
               <img id="dp-preview" src="#" alt="Preview">
               <button type="button" id="crop-btn" class="btn-small">Crop</button>
             </div>
           </div>
-          <button type="submit" class="btn-primary">Register</button>
+          <button type="submit" class="btn-primary" id="register-submit-btn">Register</button>
           <p id="register-message" class="form-message"></p>
         </form>
 
         <div id="ssn-display" class="ssn-card hidden">
-          <p>Your Swarg Social Number (SSN):</p>
+          <p>Your Swarg Social Number (Virtual SSN):</p>
           <h2 id="ssn-value"></h2>
-          <button id="copy-ssn" class="btn-secondary"><i class="fas fa-copy"></i> Copy</button>
+          <button type="button" id="copy-ssn" class="btn-secondary"><i class="fas fa-copy"></i> Copy</button>
         </div>
+
+        <footer class="auth-footer">
+          <button type="button" class="footer-link" onclick="showAbout()">About</button>
+          <span>·</span>
+          <button type="button" class="footer-link" onclick="showLegalModal('terms')">Terms</button>
+          <span>·</span>
+          <button type="button" class="footer-link" onclick="showLegalModal('privacy')">Privacy</button>
+        </footer>
       </div>
     </div>
 
@@ -77,12 +102,17 @@
     <div id="main-container" class="main-container hidden">
       <header class="app-header glass-card">
         <h2 class="logo-small">Swarg</h2>
+        <div class="header-actions">
+          <button type="button" class="btn-icon" id="header-bookmarks-btn" onclick="loadBookmarks()" title="Saved Posts">
+            <i class="fas fa-bookmark"></i>
+          </button>
+        </div>
       </header>
 
       <div id="content-area" class="content-area"></div>
 
       <!-- Floating Action Button for Create Post -->
-      <button id="fab-create" class="fab">
+      <button id="fab-create" class="fab" title="Create Post" aria-label="Create Post">
         <i class="fas fa-plus"></i>
       </button>
 
@@ -125,8 +155,48 @@
         <div class="modal-body" id="comments-list"></div>
         <div class="modal-footer">
           <input type="text" id="comment-input" placeholder="Write a comment...">
-          <button id="submit-comment"><i class="fas fa-paper-plane"></i></button>
+          <button type="button" id="submit-comment" class="btn-send-circle" aria-label="Send comment">
+            <i class="fas fa-paper-plane"></i>
+          </button>
         </div>
+      </div>
+    </div>
+
+    <!-- Edit Post Modal -->
+    <div id="edit-post-modal" class="modal">
+      <div class="modal-content glass-card">
+        <div class="modal-header">
+          <h3>Edit Post</h3>
+          <button class="close-modal"><i class="fas fa-times"></i></button>
+        </div>
+        <div class="modal-body">
+          <textarea id="edit-post-content" class="modal-textarea" rows="5" placeholder="Update your post..."></textarea>
+        </div>
+        <div class="modal-footer">
+          <button type="button" id="save-edit-post" class="btn-primary" style="width:100%;">Save Changes</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Bookmarks Modal -->
+    <div id="bookmarks-modal" class="modal">
+      <div class="modal-content glass-card">
+        <div class="modal-header">
+          <h3>Saved Posts</h3>
+          <button class="close-modal"><i class="fas fa-times"></i></button>
+        </div>
+        <div class="modal-body" id="bookmarks-list"></div>
+      </div>
+    </div>
+
+    <!-- Profile Views Modal -->
+    <div id="profile-views-modal" class="modal">
+      <div class="modal-content glass-card">
+        <div class="modal-header">
+          <h3>Profile Views</h3>
+          <button class="close-modal"><i class="fas fa-times"></i></button>
+        </div>
+        <div class="modal-body" id="profile-views-list"></div>
       </div>
     </div>
 
@@ -137,7 +207,7 @@
           <button class="close-modal"><i class="fas fa-times"></i></button>
         </div>
         <div class="modal-body" id="story-image-container"></div>
-        <div style="display: flex; gap: 10px; justify-content: center; margin-top: 10px; padding-bottom: 20px;">
+        <div style="display: flex; gap: 16px; justify-content: center; margin-top: 10px; padding-bottom: 20px;">
           <button id="like-story" class="btn-icon"><i class="fas fa-heart"></i> <span id="story-likes">0</span></button>
           <button id="delete-story" class="btn-icon"><i class="fas fa-trash"></i></button>
         </div>
@@ -162,7 +232,7 @@
       </div>
     </div>
 
-    <!-- Add Contact Modal (updated with identifier) -->
+    <!-- Add Contact Modal -->
     <div id="add-contact-modal" class="modal">
       <div class="modal-content glass-card">
         <div class="modal-header">
@@ -170,14 +240,14 @@
           <button class="close-modal"><i class="fas fa-times"></i></button>
         </div>
         <div class="modal-body">
-          <input type="text" id="contact-identifier" placeholder="Username or SSN" class="modal-input">
+          <input type="text" id="contact-identifier" placeholder="Username or Swarg SSN" class="modal-input">
           <input type="text" id="contact-nickname" placeholder="Nickname (optional)" class="modal-input">
-          <button id="save-contact" class="btn-primary">Save</button>
+          <button id="save-contact" class="btn-primary" style="width:100%;">Save</button>
         </div>
       </div>
     </div>
 
-    <!-- Create Group Modal (with DP and member search) -->
+    <!-- Create Group Modal -->
     <div id="create-group-modal" class="modal">
       <div class="modal-content glass-card">
         <div class="modal-header">
@@ -191,16 +261,16 @@
             <input type="file" id="group-dp-create" accept="image/*">
             <div id="group-dp-create-preview" class="preview-small"></div>
           </div>
-          <p>Add members (search by username):</p>
+          <p style="margin:10px 0 6px; font-size:0.85rem; color:var(--text-secondary);">Add members (search by name or username):</p>
           <input type="text" id="member-search" placeholder="Search users..." class="modal-input">
           <div id="member-search-results"></div>
           <div id="selected-members" class="selected-members"></div>
-          <button id="create-group-btn" class="btn-primary">Create</button>
+          <button id="create-group-btn" class="btn-primary" style="width:100%; margin-top:10px;">Create</button>
         </div>
       </div>
     </div>
 
-    <!-- Create Post Modal (full screen) -->
+    <!-- Create Post Modal -->
     <div id="create-post-modal" class="modal">
       <div class="modal-content glass-card fullscreen-modal">
         <div class="modal-header">
@@ -208,15 +278,15 @@
           <button class="close-modal"><i class="fas fa-times"></i></button>
         </div>
         <div class="modal-body">
-          <textarea id="post-content" placeholder="What's on your mind?" rows="4"></textarea>
+          <textarea id="post-content" placeholder="What's on your mind?" rows="5"></textarea>
           <div class="media-preview" id="post-media-preview"></div>
           <div class="create-post-actions">
             <input type="file" id="post-media" accept="image/*" hidden>
-            <button class="btn-secondary" id="attach-media"><i class="fas fa-image"></i> Add Image</button>
+            <button type="button" class="btn-secondary" id="attach-media"><i class="fas fa-image"></i> Add Image</button>
           </div>
         </div>
         <div class="modal-footer">
-          <button id="submit-post" class="btn-primary">Post</button>
+          <button type="button" id="submit-post" class="btn-primary" style="width:100%;">Post</button>
         </div>
       </div>
     </div>
@@ -232,7 +302,7 @@
           <div class="profile-pic-edit">
             <img id="edit-profile-pic" src="" alt="Profile">
             <input type="file" id="edit-dp" accept="image/*" hidden>
-            <button class="btn-secondary" id="change-pic-btn">Change Photo</button>
+            <button type="button" class="btn-secondary" id="change-pic-btn">Change Photo (max 5MB)</button>
           </div>
           <div class="form-group">
             <label>Name</label>
@@ -269,26 +339,31 @@
               <option value="It's complicated">It's complicated</option>
             </select>
           </div>
-          <hr>
+          <hr class="modal-divider">
           <div class="form-group">
             <label>Change Password</label>
-            <input type="password" id="edit-password" placeholder="New password (leave blank to keep current)">
+            <div class="input-field compact-input">
+              <input type="password" id="edit-password" placeholder="New password (leave blank to keep current)">
+              <button type="button" class="toggle-password" data-target="edit-password" aria-label="Show password">
+                <i class="fas fa-eye"></i>
+              </button>
+            </div>
           </div>
-          <hr>
+          <hr class="modal-divider">
           <div class="danger-zone">
             <h4>Delete Account</h4>
-            <p>This action is permanent. Enter your password to confirm.</p>
-            <input type="password" id="delete-password" placeholder="Your password">
-            <button id="delete-account-btn" class="btn-danger">Delete My Account</button>
+            <p style="font-size:0.85rem; color:var(--text-secondary); margin:6px 0 10px;">This action is permanent. Enter your password to confirm.</p>
+            <input type="password" id="delete-password" placeholder="Your password" class="modal-input">
+            <button type="button" id="delete-account-btn" class="btn-danger">Delete My Account</button>
           </div>
         </div>
         <div class="modal-footer">
-          <button id="save-profile" class="btn-primary">Save Changes</button>
+          <button type="button" id="save-profile" class="btn-primary" style="width:100%;">Save Changes</button>
         </div>
       </div>
     </div>
 
-    <!-- Group Info Modal (new) -->
+    <!-- Group Info Modal -->
     <div id="group-info-modal" class="modal">
       <div class="modal-content glass-card">
         <div class="modal-header">
@@ -304,7 +379,7 @@
               <p>Members: <span id="group-info-member-count"></span></p>
             </div>
           </div>
-          <hr>
+          <hr class="modal-divider">
           <div id="group-info-members"></div>
           <div id="group-admin-actions" class="hidden" style="margin-top:20px;">
             <button class="btn-primary" id="group-edit-btn">Edit Group</button>
@@ -325,21 +400,21 @@
           <div id="group-details"></div>
           <div class="setting-item">
             <label>Group Name</label>
-            <input type="text" id="group-name-edit" placeholder="Group name">
+            <input type="text" id="group-name-edit" placeholder="Group name" class="modal-input" style="margin-bottom:0;">
           </div>
           <div class="setting-item">
             <label>Group DP</label>
             <input type="file" id="group-dp" accept="image/*">
             <div id="group-dp-preview" class="preview-small"></div>
           </div>
-          <button id="update-group" class="btn-primary">Update Group</button>
-          <hr>
+          <button id="update-group" class="btn-primary" style="width:100%; margin:10px 0;">Update Group</button>
+          <hr class="modal-divider">
           <div id="group-members-list"></div>
-          <button id="generate-invite" class="btn-secondary">Generate Invite Link</button>
-          <div id="invite-link-container" class="hidden">
-            <p>Invite link:</p>
+          <button id="generate-invite" class="btn-secondary" style="width:100%; margin-top:10px;">Generate Invite Link</button>
+          <div id="invite-link-container" class="hidden" style="margin-top:10px;">
+            <p style="font-size:0.85rem; margin-bottom:6px;">Invite link:</p>
             <div style="display: flex; gap: 5px;">
-              <input type="text" id="invite-link" readonly>
+              <input type="text" id="invite-link" class="modal-input" style="margin-bottom:0;" readonly>
               <button id="copy-invite" class="btn-secondary"><i class="fas fa-copy"></i></button>
             </div>
           </div>
@@ -366,18 +441,29 @@
           <button class="close-modal"><i class="fas fa-times"></i></button>
         </div>
         <div class="modal-body">
-          <div class="setting-item" onclick="document.getElementById('edit-profile-modal').classList.add('active'); document.getElementById('settings-modal').classList.remove('active'); openEditProfileModal();">
+          <div class="setting-item" onclick="document.getElementById('settings-modal').classList.remove('active'); openEditProfileModal();">
             <i class="fas fa-user"></i> Edit Profile
+          </div>
+          <div class="setting-item" onclick="document.getElementById('settings-modal').classList.remove('active'); loadBookmarks();">
+            <i class="fas fa-bookmark"></i> Saved Posts
+          </div>
+          <div class="setting-item" onclick="document.getElementById('settings-modal').classList.remove('active'); showProfileViews();">
+            <i class="fas fa-eye"></i> Profile Views
           </div>
           <div class="setting-item" onclick="logout()">
             <i class="fas fa-sign-out-alt"></i> Logout
           </div>
-          <hr>
+          <hr class="modal-divider">
           <div class="setting-item" onclick="showAbout()">
-            <i class="fas fa-info-circle"></i> About
+            <i class="fas fa-info-circle"></i> About Swarg Social
           </div>
-          <p class="creator-credit">Creator: Amar Kumar</p>
-          <p>Version 3.0</p>
+          <div class="setting-item" onclick="showLegalModal('terms')">
+            <i class="fas fa-file-contract"></i> Terms of Service
+          </div>
+          <div class="setting-item" onclick="showLegalModal('privacy')">
+            <i class="fas fa-shield-alt"></i> Privacy Policy
+          </div>
+          <p class="creator-credit">Creator: Amar Kumar · Version 3.1</p>
         </div>
       </div>
     </div>
@@ -389,11 +475,22 @@
           <h3>About Swarg Social</h3>
           <button class="close-modal"><i class="fas fa-times"></i></button>
         </div>
-        <div class="modal-body">
-          <p>Swarg Social is a premium social platform created by Amar Kumar.</p>
-          <p>Version 3.0</p>
-          <p>All rights reserved.</p>
+        <div class="modal-body legal-text">
+          <p><strong>Swarg Social</strong> is a fast, modern social platform created by Amar Kumar.</p>
+          <p>Every account gets a virtual <strong>Swarg Social Number (SSN)</strong> (e.g. <code>+1(212)908-XXXX</code>) used purely as a fun in-app ID — it is not a real phone number.</p>
+          <p>Version 3.1 · All rights reserved.</p>
         </div>
+      </div>
+    </div>
+
+    <!-- Legal Modal (Terms / Privacy) -->
+    <div id="legal-modal" class="modal">
+      <div class="modal-content glass-card">
+        <div class="modal-header">
+          <h3 id="legal-modal-title">Terms</h3>
+          <button class="close-modal"><i class="fas fa-times"></i></button>
+        </div>
+        <div class="modal-body legal-text" id="legal-modal-body"></div>
       </div>
     </div>
 
@@ -417,6 +514,6 @@
 
   <script src="/socket.io/socket.io.js"></script>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/cropperjs/1.5.13/cropper.min.js"></script>
-  <script src="/app.js"></script>
+  <script src="/app.js?v=3.1"></script>
 </body>
 </html>
