@@ -1,7 +1,7 @@
 {
   "name": "swarg-social-backend",
-  "version": "3.0.0",
-  "description": "Backend for Swarg Social – premium social platform",
+  "version": "5.0.0",
+  "description": "Backend for Swarg Social \u2013 premium social platform",
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
@@ -14,7 +14,8 @@
     "express": "^4.18.2",
     "jsonwebtoken": "^9.0.2",
     "mongoose": "^7.5.0",
-    "socket.io": "^4.7.2"
+    "socket.io": "^4.7.2",
+    "web-push": "^3.6.7"
   },
   "devDependencies": {
     "nodemon": "^3.0.1"

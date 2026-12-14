@@ -7,6 +7,8 @@ const socketIo = require('socket.io');
 const jwt = require('jsonwebtoken');
 const cloudinary = require('cloudinary').v2;
 const crypto = require('crypto');
+let webpush = null;
+try { webpush = require('web-push'); } catch (e) { console.warn('web-push not installed yet'); }
 
 // Import models
 const User = require('./models/User');
@@ -60,6 +62,51 @@ mongoose.connect(process.env.MONGO_URI, {
 
 const JWT_SECRET = process.env.JWT_SECRET;
 const AI_TEST_KEY = process.env.AI_TEST_KEY || 'SWARG_QA_2026';
+const VAPID_PUBLIC_KEY = (process.env.VAPID_PUBLIC_KEY || '').trim();
+const VAPID_PRIVATE_KEY = (process.env.VAPID_PRIVATE_KEY || '').trim();
+const VAPID_SUBJECT = process.env.VAPID_SUBJECT || 'mailto:admin@swargsocial.hiamar.online';
+let pushEnabled = false;
+if (webpush && VAPID_PUBLIC_KEY && VAPID_PRIVATE_KEY) {
+  try {
+    webpush.setVapidDetails(VAPID_SUBJECT, VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY);
+    pushEnabled = true;
+    console.log('✅ Web Push (VAPID) enabled');
+  } catch (err) {
+    console.error('❌ Web Push VAPID config error:', err.message);
+  }
+}
+
+async function sendPushToUser(userId, { title = 'Swarg Social', body = '', url = '/', tag = 'swarg-push' } = {}) {
+  if (!pushEnabled || !webpush || !userId) return;
+  try {
+    const uid = typeof userId === 'string' && mongoose.Types.ObjectId.isValid(userId)
+      ? new mongoose.Types.ObjectId(userId)
+      : userId;
+    const rawUser = await User.collection.findOne({ _id: uid }, { projection: { pushSubscriptions: 1 } });
+    const subs = Array.isArray(rawUser?.pushSubscriptions) ? rawUser.pushSubscriptions : [];
+    if (!subs.length) return;
+
+    const payload = JSON.stringify({ title, body, url, tag });
+    const deadEndpoints = [];
+    await Promise.all(subs.map(async (sub) => {
+      try {
+        await webpush.sendNotification(sub, payload, { TTL: 86400 });
+      } catch (err) {
+        if (err && (err.statusCode === 404 || err.statusCode === 410)) {
+          if (sub.endpoint) deadEndpoints.push(sub.endpoint);
+        }
+      }
+    }));
+    if (deadEndpoints.length) {
+      await User.collection.updateOne(
+        { _id: uid },
+        { $pull: { pushSubscriptions: { endpoint: { $in: deadEndpoints } } } }
+      ).catch(() => {});
+    }
+  } catch (err) {
+    console.error('Web Push send error:', err.message);
+  }
+}
 
 // ========== Helpers ==========
 function escapeRegex(str) {
@@ -156,10 +203,57 @@ const ownerMiddleware = (req, res, next) => {
 app.get('/api/health', (req, res) => {
   res.json({
     status: 'ok',
-    version: '4.0',
+    version: '5.0',
+    pushEnabled,
     uptime: Math.floor(process.uptime()),
     dbState: mongoose.connection.readyState
   });
+});
+
+// ---- Web Push Notification Routes (100% Free W3C VAPID) ----
+app.get('/api/push/vapid-public-key', (req, res) => {
+  res.json({ publicKey: VAPID_PUBLIC_KEY, enabled: pushEnabled });
+});
+
+app.post('/api/push/subscribe', authMiddleware, async (req, res) => {
+  try {
+    const sub = req.body?.subscription;
+    if (!sub || !sub.endpoint || !sub.keys?.p256dh || !sub.keys?.auth) {
+      return res.status(400).json({ error: 'Invalid push subscription' });
+    }
+    const cleanSub = {
+      endpoint: sub.endpoint,
+      expirationTime: sub.expirationTime || null,
+      keys: { p256dh: sub.keys.p256dh, auth: sub.keys.auth }
+    };
+    await User.collection.updateOne(
+      { _id: req.user._id },
+      { $pull: { pushSubscriptions: { endpoint: cleanSub.endpoint } } }
+    );
+    await User.collection.updateOne(
+      { _id: req.user._id },
+      { $push: { pushSubscriptions: cleanSub } }
+    );
+    res.json({ subscribed: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/push/test', authMiddleware, async (req, res) => {
+  try {
+    if (!pushEnabled) {
+      return res.status(400).json({ error: 'VAPID keys not configured on server yet' });
+    }
+    await sendPushToUser(req.user._id, {
+      title: 'Swarg Social 🔔',
+      body: 'Background Chrome push notifications are working!',
+      tag: 'swarg-test'
+    });
+    res.json({ sent: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
 });
 
 // ========== Socket.io ==========
@@ -267,6 +361,7 @@ io.on('connection', (socket) => {
         });
         await notification.save();
         io.to(to).emit('new notification', { notification });
+        sendPushToUser(to, { title: message.sender.name, body: message.content || '📷 Sent a photo', tag: `swarg-pm-${socket.userId}` });
       }
     } catch (err) {
       console.error('Socket private message error:', err);
@@ -336,7 +431,10 @@ io.on('connection', (socket) => {
           message: `New message in ${group.name} from ${message.sender.name}`
         }));
         const inserted = await Notification.insertMany(notifs);
-        inserted.forEach(n => io.to(n.user.toString()).emit('new notification', { notification: n }));
+        inserted.forEach(n => {
+          io.to(n.user.toString()).emit('new notification', { notification: n });
+          sendPushToUser(n.user, { title: group.name, body: `${message.sender.name}: ${message.content || '📷 Photo'}`, tag: `swarg-gm-${groupId}` });
+        });
       }
     } catch (err) {
       console.error('Socket group message error:', err);
@@ -880,6 +978,7 @@ app.post('/api/broadcast', authMiddleware, ownerMiddleware, async (req, res) => 
     }
 
     io.emit('system notification', { message, from: 'Swarg Social' });
+    allUsers.forEach(u => sendPushToUser(u._id, { title: 'Swarg Social 📢', body: message, tag: 'swarg-broadcast' }));
     res.json({ success: true, message: 'Broadcast sent to all users' });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -913,6 +1012,7 @@ app.post('/api/follow/:userId', authMiddleware, async (req, res) => {
     });
     await notification.save();
     io.to(req.params.userId).emit('new notification', { notification });
+    sendPushToUser(req.params.userId, { title: 'New Follower', body: `${req.user.name} started following you`, tag: 'swarg-follow' });
 
     res.json({ message: 'Followed' });
   } catch (err) {
@@ -1463,7 +1563,10 @@ async function notifyMentions(text, fromUser, postId) {
     message: `${fromUser.name} mentioned you in a post`
   }));
   const inserted = await Notification.insertMany(notifs).catch(() => []);
-  inserted.forEach(n => io.to(n.user.toString()).emit('new notification', { notification: n }));
+  inserted.forEach(n => {
+    io.to(n.user.toString()).emit('new notification', { notification: n });
+    sendPushToUser(n.user, { title: 'Swarg Social', body: n.message, tag: 'swarg-mention' });
+  });
 }
 
 // ---- Posts (Static routes like /bookmarks BEFORE /:postId!) ----
@@ -1785,6 +1888,7 @@ app.post('/api/posts/:postId/react', authMiddleware, async (req, res) => {
       });
       await notification.save();
       io.to(rawPost.user.toString()).emit('new notification', { notification });
+      sendPushToUser(rawPost.user, { title: 'Swarg Social', body: `${req.user.name} reacted ${emoji} to your post`, tag: 'swarg-react' });
     }
 
     res.json({ reactions });
@@ -1816,6 +1920,7 @@ app.put('/api/posts/:postId/like', authMiddleware, async (req, res) => {
       });
       await notification.save();
       io.to(post.user.toString()).emit('new notification', { notification });
+      sendPushToUser(post.user, { title: 'Swarg Social', body: `${req.user.name} liked your post`, tag: 'swarg-like' });
     }
 
     res.json({ likes: post.likes, liked: index === -1 });
@@ -1844,6 +1949,7 @@ app.post('/api/posts/:postId/comment', authMiddleware, async (req, res) => {
       });
       await notification.save();
       io.to(post.user.toString()).emit('new notification', { notification });
+      sendPushToUser(post.user, { title: 'New Comment', body: `${req.user.name}: ${text.substring(0, 60)}`, tag: 'swarg-comment' });
     }
     notifyMentions(text, req.user, post._id).catch(() => {});
 
