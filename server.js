@@ -197,6 +197,10 @@ const authMiddleware = async (req, res, next) => {
     const decoded = jwt.verify(token, JWT_SECRET);
     const user = await User.findById(decoded.id).select('-password');
     if (!user) return res.status(401).json({ error: 'Invalid token' });
+    const suspDoc = await User.collection.findOne({ _id: user._id }, { projection: { suspended: 1 } });
+    if (suspDoc?.suspended && !isOwnerUser(user)) {
+      return res.status(403).json({ error: 'Your account has been suspended by Swarg Admin.' });
+    }
     req.user = user;
     next();
   } catch {
@@ -215,7 +219,7 @@ const ownerMiddleware = (req, res, next) => {
 app.get('/api/health', (req, res) => {
   res.json({
     status: 'ok',
-    version: '5.0',
+    version: '6.0',
     pushEnabled,
     uptime: Math.floor(process.uptime()),
     dbState: mongoose.connection.readyState
@@ -349,6 +353,17 @@ io.on('connection', (socket) => {
             } catch (uploadErr) {
               console.error('Chat media upload error:', uploadErr);
             }
+          } else if (item.url?.startsWith('data:audio')) {
+            try {
+              const upload = await cloudinary.uploader.upload(item.url, {
+                folder: 'swarg_social/voice',
+                resource_type: 'video',
+                timeout: 45000
+              });
+              processedMedia.push({ url: upload.secure_url, publicId: upload.public_id, type: 'audio' });
+            } catch (uploadErr) {
+              console.error('Voice upload error:', uploadErr);
+            }
           } else if (item.url) {
             processedMedia.push(item);
           }
@@ -368,6 +383,13 @@ io.on('connection', (socket) => {
         readBy: [socket.userId]
       });
       await message.save();
+      const chatExtra = await Chat.collection.findOne({ _id: chat._id }, { projection: { disappearing24h: 1 } });
+      if (chatExtra?.disappearing24h) {
+        await Message.collection.updateOne(
+          { _id: message._id },
+          { $set: { expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000) } }
+        );
+      }
       chat.lastMessage = message._id;
       chat.updatedAt = Date.now();
       await chat.save();
@@ -399,7 +421,7 @@ io.on('connection', (socket) => {
         });
         await notification.save();
         io.to(to).emit('new notification', { notification });
-        sendPushToUser(to, { title: message.sender.name, body: message.content || 'Sent a photo', icon: message.sender.profilePic || '', tag: `swarg-pm-${socket.userId}` });
+        sendPushToUser(to, { title: message.sender.name, body: message.content || (processedMedia[0]?.type === 'audio' ? '🎤 Voice message' : 'Sent a photo'), icon: message.sender.profilePic || '', tag: `swarg-pm-${socket.userId}` });
       }
     } catch (err) {
       console.error('Socket private message error:', err);
@@ -425,6 +447,17 @@ io.on('connection', (socket) => {
               processedMedia.push({ url: upload.secure_url, publicId: upload.public_id, type: 'image' });
             } catch (uploadErr) {
               console.error('Group media upload error:', uploadErr);
+            }
+          } else if (item.url?.startsWith('data:audio')) {
+            try {
+              const upload = await cloudinary.uploader.upload(item.url, {
+                folder: 'swarg_social/voice',
+                resource_type: 'video',
+                timeout: 45000
+              });
+              processedMedia.push({ url: upload.secure_url, publicId: upload.public_id, type: 'audio' });
+            } catch (uploadErr) {
+              console.error('Voice upload error:', uploadErr);
             }
           } else if (item.url) {
             processedMedia.push(item);
@@ -477,6 +510,39 @@ io.on('connection', (socket) => {
     } catch (err) {
       console.error('Socket group message error:', err);
     }
+  });
+
+  // ---- WebRTC Audio/Video Call Signaling ----
+  socket.on('call:offer', (data) => {
+    if (!data?.to || !data?.offer) return;
+    io.to(data.to.toString()).emit('call:offer', {
+      from: socket.userId,
+      offer: data.offer,
+      callType: data.callType || 'audio',
+      callerName: data.callerName || 'Swarg User',
+      callerAvatar: data.callerAvatar || ''
+    });
+    sendPushToUser(data.to, {
+      title: data.callerName || 'Swarg Social',
+      body: data.callType === 'video' ? 'Incoming Video Call' : 'Incoming Voice Call',
+      icon: data.callerAvatar || '',
+      tag: `swarg-call-${socket.userId}`
+    });
+  });
+
+  socket.on('call:answer', (data) => {
+    if (!data?.to || !data?.answer) return;
+    io.to(data.to.toString()).emit('call:answer', { from: socket.userId, answer: data.answer });
+  });
+
+  socket.on('call:ice', (data) => {
+    if (!data?.to || !data?.candidate) return;
+    io.to(data.to.toString()).emit('call:ice', { from: socket.userId, candidate: data.candidate });
+  });
+
+  socket.on('call:end', (data) => {
+    if (!data?.to) return;
+    io.to(data.to.toString()).emit('call:end', { from: socket.userId, reason: data.reason || 'ended' });
   });
 
   socket.on('disconnect', () => {
@@ -584,8 +650,11 @@ app.post('/api/auth/login', async (req, res) => {
     }
     const rawExtra = await User.collection.findOne(
       { _id: user._id },
-      { projection: { coverBanner: 1, isPrivate: 1 } }
+      { projection: { coverBanner: 1, isPrivate: 1, suspended: 1 } }
     );
+    if (rawExtra?.suspended && !isOwnerUser(user)) {
+      return res.status(403).json({ error: 'Your account has been suspended by Swarg Admin.' });
+    }
     res.json({
       user: {
         ...user.toObject(),
@@ -654,26 +723,67 @@ app.get('/api/auth/me', authMiddleware, async (req, res) => {
 // ---- Owner Pro Admin Routes (Strictly locked to @amar) ----
 app.get('/api/admin/overview', authMiddleware, ownerMiddleware, async (req, res) => {
   try {
-    const [totalUsers, totalPosts, aiTestEnabled, users] = await Promise.all([
+    const [totalUsers, totalPosts, totalMessages, totalStories, aiTestEnabled, users, rawUsersExtra, recentPosts] = await Promise.all([
       User.countDocuments(),
       Post.countDocuments(),
+      Message.countDocuments(),
+      Story.countDocuments({ expiresAt: { $gt: new Date() } }),
       getAiTestEnabled(),
       User.find()
         .select('name username profilePic ssn verified ownerBadge createdAt')
         .sort({ createdAt: -1 })
         .limit(100)
-        .lean()
+        .lean(),
+      User.collection.find({ suspended: true }, { projection: { _id: 1 } }).toArray(),
+      Post.find().sort({ createdAt: -1 }).limit(40).populate('user', 'name username').lean()
     ]);
+
+    const suspendedSet = new Set(rawUsersExtra.map(u => u._id.toString()));
+    users.forEach(u => { u.suspended = suspendedSet.has(u._id.toString()); });
+
+    await attachPostExtras(recentPosts);
+    const topPosts = recentPosts
+      .filter(p => p.user)
+      .map(p => ({
+        _id: p._id,
+        author: p.user.name,
+        username: p.user.username,
+        preview: (p.content || 'Media post').slice(0, 60),
+        engagement: (p.likes?.length || 0) + (p.comments?.length || 0) + (p.reactions?.length || 0)
+      }))
+      .sort((a, b) => b.engagement - a.engagement)
+      .slice(0, 5);
+
     res.json({
       stats: {
         totalUsers,
         totalPosts,
+        totalMessages,
+        totalStories,
         onlineCount: onlineUsers.size
       },
       aiTestEnabled,
       aiTestUrl: `${req.protocol}://${req.get('host')}/?ai_test=${AI_TEST_KEY}`,
-      users
+      users,
+      topPosts
     });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/admin/users/:userId/suspend', authMiddleware, ownerMiddleware, async (req, res) => {
+  try {
+    if (req.params.userId === req.user._id.toString()) {
+      return res.status(400).json({ error: 'Cannot suspend owner account' });
+    }
+    if (!mongoose.Types.ObjectId.isValid(req.params.userId)) {
+      return res.status(400).json({ error: 'Invalid user ID' });
+    }
+    const uid = new mongoose.Types.ObjectId(req.params.userId);
+    const suspended = !!req.body?.suspended;
+    await User.collection.updateOne({ _id: uid }, { $set: { suspended } });
+    res.json({ userId: req.params.userId, suspended });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -1553,6 +1663,57 @@ app.post('/api/stories/:storyId/like', authMiddleware, async (req, res) => {
   }
 });
 
+app.post('/api/stories/:storyId/reply', authMiddleware, async (req, res) => {
+  try {
+    const text = (req.body?.text || '').trim();
+    if (!text) return res.status(400).json({ error: 'Reply cannot be empty' });
+    const story = await Story.findById(req.params.storyId).lean();
+    if (!story) return res.status(404).json({ error: 'Story not found' });
+    const targetId = story.user.toString();
+    if (targetId === req.user._id.toString()) {
+      return res.status(400).json({ error: 'Cannot reply to your own story' });
+    }
+    let chat = await Chat.findOne({ participants: { $all: [req.user._id, story.user] } });
+    if (!chat) {
+      chat = new Chat({ participants: [req.user._id, story.user] });
+      await chat.save();
+    }
+    const message = new Message({
+      chat: chat._id,
+      sender: req.user._id,
+      content: `Replied to your story: ${text}`,
+      media: story.media?.url ? [{ url: story.media.url, type: 'image' }] : [],
+      readBy: [req.user._id]
+    });
+    await message.save();
+    chat.lastMessage = message._id;
+    chat.updatedAt = Date.now();
+    await chat.save();
+
+    io.to(targetId).emit('private message', {
+      _id: message._id,
+      chatId: chat._id,
+      from: req.user._id,
+      fromName: req.user.name,
+      fromAvatar: req.user.profilePic,
+      fromVerified: req.user.verified,
+      fromOwner: req.user.ownerBadge,
+      content: message.content,
+      media: message.media,
+      createdAt: message.createdAt
+    });
+    sendPushToUser(targetId, {
+      title: req.user.name,
+      body: `Replied to your story: ${text}`,
+      icon: req.user.profilePic || '',
+      tag: `swarg-story-reply-${req.user._id}`
+    });
+    res.json({ sent: true, chatId: chat._id });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 app.delete('/api/stories/:storyId', authMiddleware, async (req, res) => {
   try {
     const story = await Story.findById(req.params.storyId);
@@ -1730,6 +1891,45 @@ app.get('/api/posts/feed', authMiddleware, async (req, res) => {
   } catch (err) {
     console.error('Feed error:', err);
     res.status(500).json({ error: 'Server error' });
+  }
+});
+
+app.get('/api/posts/trending', authMiddleware, async (req, res) => {
+  try {
+    const privateDocs = await Post.collection.find({ visibility: 'private' }, { projection: { _id: 1 } }).toArray();
+    const privateIds = privateDocs.map(d => d._id);
+    const posts = await Post.find(privateIds.length ? { _id: { $nin: privateIds } } : {})
+      .sort({ createdAt: -1 })
+      .limit(60)
+      .populate('user', 'name username profilePic verified ownerBadge')
+      .lean();
+    const valid = posts.filter(p => p.user);
+    await attachPostExtras(valid);
+
+    const tagCounts = {};
+    valid.forEach(p => {
+      const tags = (p.content || '').match(/#([a-zA-Z0-9_]+)/g) || [];
+      tags.forEach(t => {
+        const clean = t.slice(1).toLowerCase();
+        tagCounts[clean] = (tagCounts[clean] || 0) + 1;
+      });
+    });
+    const hashtags = Object.entries(tagCounts)
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 10)
+      .map(([tag, count]) => ({ tag, count }));
+
+    const topPosts = [...valid]
+      .sort((a, b) => {
+        const ea = (a.likes?.length || 0) + (a.comments?.length || 0) + (a.reactions?.length || 0);
+        const eb = (b.likes?.length || 0) + (b.comments?.length || 0) + (b.reactions?.length || 0);
+        return eb - ea;
+      })
+      .slice(0, 5);
+
+    res.json({ hashtags, topPosts });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
   }
 });
 
@@ -2076,6 +2276,11 @@ app.get('/api/chats', authMiddleware, async (req, res) => {
     const unreadMap = {};
     unreadCounts.forEach(u => unreadMap[u._id.toString()] = u.count);
 
+    const rawChats = await Chat.collection
+      .find({ _id: { $in: chatIds } }, { projection: { disappearing24h: 1 } })
+      .toArray();
+    const disMap = new Map(rawChats.map(rc => [rc._id.toString(), !!rc.disappearing24h]));
+
     res.json(chats.map(c => {
       const other = (c.participants || []).find(p => p && p._id.toString() !== req.user._id.toString());
       return {
@@ -2083,9 +2288,22 @@ app.get('/api/chats', authMiddleware, async (req, res) => {
         otherUser: other,
         lastMessage: c.lastMessage,
         updatedAt: c.updatedAt,
+        disappearing24h: disMap.get(c._id.toString()) || false,
         unreadCount: unreadMap[c._id.toString()] || 0
       };
     }));
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/chats/:chatId/disappearing', authMiddleware, async (req, res) => {
+  try {
+    const chat = await Chat.findOne({ _id: req.params.chatId, participants: req.user._id }).lean();
+    if (!chat) return res.status(404).json({ error: 'Chat not found' });
+    const enabled = !!req.body?.enabled;
+    await Chat.collection.updateOne({ _id: chat._id }, { $set: { disappearing24h: enabled } });
+    res.json({ chatId: chat._id, disappearing24h: enabled });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -2095,7 +2313,12 @@ app.get('/api/chats/:chatId/messages', authMiddleware, async (req, res) => {
   try {
     const chat = await Chat.findOne({ _id: req.params.chatId, participants: req.user._id }).lean();
     if (!chat) return res.status(404).json({ error: 'Chat not found' });
-    const messages = await Message.find({ chat: chat._id })
+    const now = new Date();
+    Message.collection.deleteMany({ chat: chat._id, expiresAt: { $lte: now } }).catch(() => {});
+    const messages = await Message.find({
+      chat: chat._id,
+      $or: [{ expiresAt: { $exists: false } }, { expiresAt: { $gt: now } }]
+    })
       .populate('sender', 'name username profilePic verified ownerBadge')
       .sort({ createdAt: 1 })
       .lean();
