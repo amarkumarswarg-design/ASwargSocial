@@ -594,6 +594,7 @@ function cancelVoiceRecording() {
 function stopAndSendVoiceRecording() {
   clearInterval(voiceTimerInterval);
   if (!mediaRecorder) return;
+  const recordedSecs = Math.max(1, voiceSeconds || 1);
   mediaRecorder.onstop = () => {
     const blob = new Blob(audioChunks, { type: mediaRecorder.mimeType || 'audio/webm' });
     mediaRecorder.stream?.getTracks().forEach(t => t.stop());
@@ -610,7 +611,7 @@ function stopAndSendVoiceRecording() {
         _pending: true,
         sender: currentUser,
         content: '',
-        media: [{ url: dataUrl, type: 'audio' }],
+        media: [{ url: dataUrl, type: 'audio', duration: recordedSecs }],
         createdAt: new Date().toISOString()
       });
       try {
@@ -619,10 +620,11 @@ function stopAndSendVoiceRecording() {
           body: JSON.stringify({ dataUrl, type: 'audio' })
         });
         if (!uploaded?.media?.url) throw new Error('Voice upload failed');
+        const finalMedia = { ...uploaded.media, duration: recordedSecs };
         if (targetChat.type === 'private') {
-          socket.emit('private message', { to: targetChat.id, content: '', media: [uploaded.media] });
+          socket.emit('private message', { to: targetChat.id, content: '', media: [finalMedia] });
         } else {
-          socket.emit('group message', { groupId: targetChat.id, content: '', media: [uploaded.media] });
+          socket.emit('group message', { groupId: targetChat.id, content: '', media: [finalMedia] });
         }
       } catch (err) {
         const pend = document.querySelector('.message.own[data-pending="true"]');
@@ -3302,7 +3304,10 @@ function appendMessageToChat(m, scroll = true) {
   const isRead = Array.isArray(m.readBy) && m.readBy.length > 1;
   const mediaHtml = (m.media || []).map(item => {
     if (item.type === 'audio') {
-      const label = item.name ? `<div style="font-size:0.75rem;opacity:0.85;margin-bottom:3px;word-break:break-word;">🎵 ${escapeHtml(item.name)}</div>` : '';
+      const durTxt = item.duration ? `${Math.floor(item.duration/60)}:${String(item.duration%60).padStart(2,'0')}` : '';
+      const label = item.name
+        ? `<div style="font-size:0.75rem;opacity:0.85;margin-bottom:3px;word-break:break-word;">🎵 ${escapeHtml(item.name)}</div>`
+        : (durTxt ? `<div style="font-size:0.74rem;opacity:0.85;margin-bottom:3px;">🎤 Voice Note · ${durTxt}</div>` : '');
       return `<div style="margin-top:4px;">${label}<audio controls preload="metadata" src="${escapeHtml(item.url)}" class="chat-audio-player"></audio></div>`;
     }
     if (item.type === 'file') {
