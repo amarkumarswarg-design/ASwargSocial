@@ -303,6 +303,121 @@ async function refreshUnreadBadges() {
   }
 }
 
+
+// ========== Chrome Push/System Notifications & Sound Engine ==========
+let audioCtx = null;
+
+function unlockAudioContext() {
+  try {
+    const Ctx = window.AudioContext || window.webkitAudioContext;
+    if (!Ctx) return;
+    if (!audioCtx) audioCtx = new Ctx();
+    if (audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
+  } catch {}
+}
+document.addEventListener('pointerdown', unlockAudioContext, { once: true });
+
+function playNotificationSound() {
+  try {
+    const Ctx = window.AudioContext || window.webkitAudioContext;
+    if (!Ctx) return;
+    if (!audioCtx) audioCtx = new Ctx();
+    if (audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
+    const now = audioCtx.currentTime;
+    const osc = audioCtx.createOscillator();
+    const gain = audioCtx.createGain();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(660, now);
+    osc.frequency.exponentialRampToValueAtTime(990, now + 0.11);
+    gain.gain.setValueAtTime(0.001, now);
+    gain.gain.exponentialRampToValueAtTime(0.14, now + 0.02);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.24);
+    osc.connect(gain);
+    gain.connect(audioCtx.destination);
+    osc.start(now);
+    osc.stop(now + 0.25);
+  } catch {}
+}
+
+function updateNotifPermissionUI() {
+  const banner = document.getElementById('notif-perm-banner');
+  const statusEl = document.getElementById('notif-perm-status');
+  if (!('Notification' in window)) {
+    if (statusEl) statusEl.textContent = 'Unsupported';
+    banner?.classList.add('hidden');
+    return;
+  }
+  const perm = Notification.permission;
+  if (statusEl) {
+    statusEl.textContent = perm === 'granted' ? 'On' : (perm === 'denied' ? 'Blocked' : 'Off');
+  }
+  const dismissed = sessionStorage.getItem('swarg_notif_banner_dismissed') === '1';
+  if (banner) {
+    banner.classList.toggle('hidden', perm !== 'default' || dismissed);
+  }
+}
+
+function dismissNotifPermBanner() {
+  sessionStorage.setItem('swarg_notif_banner_dismissed', '1');
+  document.getElementById('notif-perm-banner')?.classList.add('hidden');
+}
+
+async function requestBrowserNotificationPermission(fromSettings = false) {
+  unlockAudioContext();
+  if (!('Notification' in window)) {
+    showToast('Your browser does not support system notifications.', 'warning');
+    return;
+  }
+  if (Notification.permission === 'denied') {
+    showToast('Notifications are blocked in Chrome. Open Chrome Site Settings → Notifications → Allow.', 'warning');
+    updateNotifPermissionUI();
+    return;
+  }
+  if (Notification.permission === 'granted') {
+    updateNotifPermissionUI();
+    if (fromSettings) {
+      showBrowserSystemNotification('Swarg Social', 'Chrome notifications & sound are active! 🔔');
+      playNotificationSound();
+      showToast('Chrome notifications are already ON!', 'success');
+    }
+    return;
+  }
+  try {
+    const result = await Notification.requestPermission();
+    updateNotifPermissionUI();
+    if (result === 'granted') {
+      playNotificationSound();
+      showBrowserSystemNotification('Swarg Social', 'Notifications enabled! You will now get instant alerts.');
+      showToast('Chrome notifications enabled! 🔔', 'success');
+    } else if (result === 'denied') {
+      showToast('Notification permission denied.', 'warning');
+    }
+  } catch (err) {
+    showToast('Could not request notification permission.', 'error');
+  }
+}
+
+async function showBrowserSystemNotification(title, body, tag = 'swarg-alert') {
+  if (!('Notification' in window) || Notification.permission !== 'granted') return;
+  try {
+    const options = {
+      body: body || '',
+      tag,
+      renotify: true,
+      vibrate: [120, 60, 120],
+      data: { url: '/' }
+    };
+    if ('serviceWorker' in navigator) {
+      const reg = await navigator.serviceWorker.ready;
+      if (reg && reg.showNotification) {
+        await reg.showNotification(title || 'Swarg Social', options);
+        return;
+      }
+    }
+    new Notification(title || 'Swarg Social', options);
+  } catch {}
+}
+
 // ========== Socket.io ==========
 function connectSocket() {
   if (!token || typeof io === 'undefined') return;
@@ -326,6 +441,10 @@ function connectSocket() {
     unreadNotifCount += 1;
     updateBadgeEl('notif-badge', unreadNotifCount);
     const msg = notification?.message || 'You have a new notification';
+    playNotificationSound();
+    if (document.hidden || currentView !== 'notifications') {
+      showBrowserSystemNotification('Swarg Social', msg, 'swarg-notif');
+    }
     if (currentView === 'notifications') {
       loadNotifications(false);
     } else {
@@ -336,6 +455,8 @@ function connectSocket() {
   socket.on('system notification', ({ message, from }) => {
     unreadNotifCount += 1;
     updateBadgeEl('notif-badge', unreadNotifCount);
+    playNotificationSound();
+    showBrowserSystemNotification(from || 'Swarg Social', message, 'swarg-broadcast');
     showToast(`📢 ${from || 'Swarg Social'}: ${message}`, 'warning', () => switchView('notifications'));
     if (currentView === 'notifications') loadNotifications(false);
   });
@@ -358,6 +479,8 @@ function connectSocket() {
     } else {
       unreadChatCount += 1;
       updateBadgeEl('chat-badge', unreadChatCount);
+      playNotificationSound();
+      showBrowserSystemNotification(msg.fromName || 'New Message', msg.content || 'Sent an image', `swarg-pm-${msg.from}`);
       showToast(`💬 ${msg.fromName || 'New message'}: ${msg.content || 'Sent an image'}`, 'info', () => {
         openPrivateChat({
           _id: msg.from,
@@ -385,6 +508,8 @@ function connectSocket() {
     } else {
       unreadChatCount += 1;
       updateBadgeEl('chat-badge', unreadChatCount);
+      playNotificationSound();
+      showBrowserSystemNotification(msg.fromName || 'Group Message', msg.content || 'Sent an image', `swarg-gm-${msg.groupId}`);
       showToast(`👥 ${msg.fromName || 'Group'}: ${msg.content || 'Sent an image'}`, 'info', () => switchView('chats'));
     }
   });
@@ -548,6 +673,7 @@ async function enterMainApp() {
     // ignore
   }
 
+  updateNotifPermissionUI();
   refreshUnreadBadges();
   switchView('feed');
 }
@@ -2668,7 +2794,9 @@ async function deleteGroup(groupId) {
 
 // ========== Service Worker & Start ==========
 if ('serviceWorker' in navigator) {
-  navigator.serviceWorker.register('/sw.js').catch(() => {});
+  navigator.serviceWorker.register('/sw.js').then((reg) => {
+    reg.update().catch(() => {});
+  }).catch(() => {});
 }
 
 document.addEventListener('DOMContentLoaded', initApp);

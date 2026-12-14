@@ -1559,3 +1559,31 @@ body.chat-fullscreen .chat-input-area {
   border-color: rgba(245, 158, 11, 0.5);
   color: #fbbf24;
 }
+
+/* Chrome Notification Permission Banner */
+.notif-perm-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin: 6px 10px 0;
+  padding: 10px 14px;
+  background: rgba(99, 102, 241, 0.16);
+  border: 1px solid rgba(99, 102, 241, 0.45);
+  border-radius: 18px;
+  backdrop-filter: blur(10px);
+}
+.notif-perm-text {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+.notif-perm-text strong { font-size: 0.85rem; display: block; }
+.notif-perm-text p { font-size: 0.74rem; color: var(--text-secondary); margin-top: 2px; }
+.notif-perm-btns {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
