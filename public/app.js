@@ -362,6 +362,44 @@ function dismissNotifPermBanner() {
   document.getElementById('notif-perm-banner')?.classList.add('hidden');
 }
 
+function urlBase64ToUint8Array(base64String) {
+  const padding = '='.repeat((4 - (base64String.length % 4)) % 4);
+  const base64 = (base64String + padding).replace(/-/g, '+').replace(/_/g, '/');
+  const rawData = window.atob(base64);
+  const outputArray = new Uint8Array(rawData.length);
+  for (let i = 0; i < rawData.length; ++i) {
+    outputArray[i] = rawData.charCodeAt(i);
+  }
+  return outputArray;
+}
+
+async function subscribeUserToWebPush() {
+  if (!token || !('serviceWorker' in navigator) || !('PushManager' in window)) return false;
+  if (!('Notification' in window) || Notification.permission !== 'granted') return false;
+  try {
+    const keyRes = await fetch('/api/push/vapid-public-key');
+    const keyData = await keyRes.json();
+    if (!keyData.enabled || !keyData.publicKey) return false;
+
+    const reg = await navigator.serviceWorker.ready;
+    let sub = await reg.pushManager.getSubscription();
+    if (!sub) {
+      sub = await reg.pushManager.subscribe({
+        userVisibleOnly: true,
+        applicationServerKey: urlBase64ToUint8Array(keyData.publicKey)
+      });
+    }
+    await apiFetch('/api/push/subscribe', {
+      method: 'POST',
+      body: JSON.stringify({ subscription: sub.toJSON() })
+    });
+    return true;
+  } catch (err) {
+    console.warn('Web Push subscribe skipped:', err.message);
+    return false;
+  }
+}
+
 async function requestBrowserNotificationPermission(fromSettings = false) {
   unlockAudioContext();
   if (!('Notification' in window)) {
@@ -371,14 +409,22 @@ async function requestBrowserNotificationPermission(fromSettings = false) {
   if (Notification.permission === 'denied') {
     showToast('Notifications are blocked in Chrome. Open Chrome Site Settings → Notifications → Allow.', 'warning');
     updateNotifPermissionUI();
+  subscribeUserToWebPush();
     return;
   }
   if (Notification.permission === 'granted') {
     updateNotifPermissionUI();
+    const ok = await subscribeUserToWebPush();
     if (fromSettings) {
-      showBrowserSystemNotification('Swarg Social', 'Chrome notifications & sound are active! 🔔');
       playNotificationSound();
-      showToast('Chrome notifications are already ON!', 'success');
+      if (ok) {
+        apiFetch('/api/push/test', { method: 'POST' })
+          .then(() => showToast('Test Push Notification sent to your phone! 🔔', 'success'))
+          .catch(() => showBrowserSystemNotification('Swarg Social', 'Chrome notifications are ON! 🔔'));
+      } else {
+        showBrowserSystemNotification('Swarg Social', 'Chrome notifications are ON! 🔔');
+        showToast('Chrome notifications are ON!', 'success');
+      }
     }
     return;
   }
@@ -387,8 +433,9 @@ async function requestBrowserNotificationPermission(fromSettings = false) {
     updateNotifPermissionUI();
     if (result === 'granted') {
       playNotificationSound();
-      showBrowserSystemNotification('Swarg Social', 'Notifications enabled! You will now get instant alerts.');
-      showToast('Chrome notifications enabled! 🔔', 'success');
+      await subscribeUserToWebPush();
+      showBrowserSystemNotification('Swarg Social', 'Background Chrome notifications enabled! 🔔');
+      showToast('Chrome Push Notifications enabled! 🔔', 'success');
     } else if (result === 'denied') {
       showToast('Notification permission denied.', 'warning');
     }
