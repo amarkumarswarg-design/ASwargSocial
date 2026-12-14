@@ -25,7 +25,7 @@ const app = express();
 const server = http.createServer(app);
 const io = socketIo(server, { cors: { origin: '*' } });
 
-// Track online users (declared before Socket.io handlers to avoid TDZ ReferenceError)
+// Track online users (declared before Socket.io handlers)
 const onlineUsers = new Map(); // userId -> socketId
 
 app.use(express.json({ limit: '15mb' }));
@@ -39,7 +39,6 @@ app.use(express.static(path.join(__dirname, 'public'), {
   }
 }));
 
-// Serve service worker cleanly if present
 app.get('/sw.js', (req, res) => {
   res.setHeader('Cache-Control', 'no-cache');
   res.sendFile(path.join(__dirname, 'sw.js'));
@@ -60,10 +59,15 @@ mongoose.connect(process.env.MONGO_URI, {
   .catch(err => console.error('❌ MongoDB connection error:', err));
 
 const JWT_SECRET = process.env.JWT_SECRET;
+const AI_TEST_KEY = process.env.AI_TEST_KEY || 'SWARG_QA_2026';
 
 // ========== Helpers ==========
 function escapeRegex(str) {
   return String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function isOwnerUser(user) {
+  return user && user.username && user.username.toLowerCase() === 'amar';
 }
 
 async function generateSSN() {
@@ -83,6 +87,50 @@ function generateToken(user) {
   );
 }
 
+async function getAiTestEnabled() {
+  const doc = await Counter.collection.findOne({ name: 'ai_test_config' });
+  if (!doc) return true; // Enabled by default until owner toggles OFF
+  return doc.enabled !== false;
+}
+
+async function setAiTestEnabled(enabled) {
+  await Counter.collection.updateOne(
+    { name: 'ai_test_config' },
+    { $set: { enabled: !!enabled, updatedAt: new Date() } },
+    { upsert: true }
+  );
+  return !!enabled;
+}
+
+async function cascadeDeleteUser(targetUserId) {
+  const userDoc = await User.findById(targetUserId);
+  if (!userDoc) return false;
+  if (userDoc.profilePicPublicId) {
+    cloudinary.uploader.destroy(userDoc.profilePicPublicId).catch(() => {});
+  }
+  const posts = await Post.find({ user: userDoc._id }).lean();
+  for (const post of posts) {
+    for (const m of (post.media || [])) {
+      if (m.publicId) cloudinary.uploader.destroy(m.publicId).catch(() => {});
+    }
+  }
+  await Promise.all([
+    Post.deleteMany({ user: userDoc._id }),
+    Story.deleteMany({ user: userDoc._id }),
+    Follow.deleteMany({ $or: [{ follower: userDoc._id }, { following: userDoc._id }] }),
+    Message.deleteMany({ sender: userDoc._id }),
+    Chat.deleteMany({ participants: userDoc._id }),
+    Group.updateMany(
+      { members: userDoc._id },
+      { $pull: { members: userDoc._id, admins: userDoc._id } }
+    ),
+    Contact.deleteMany({ $or: [{ owner: userDoc._id }, { contact: userDoc._id }] }),
+    Notification.deleteMany({ $or: [{ user: userDoc._id }, { from: userDoc._id }] }),
+    User.findByIdAndDelete(userDoc._id)
+  ]);
+  return true;
+}
+
 const authMiddleware = async (req, res, next) => {
   const token = req.header('Authorization')?.replace('Bearer ', '');
   if (!token) return res.status(401).json({ error: 'No token provided' });
@@ -97,10 +145,18 @@ const authMiddleware = async (req, res, next) => {
   }
 };
 
-// ========== Health Check (Lightweight for uptime monitors / fast wake-up) ==========
+const ownerMiddleware = (req, res, next) => {
+  if (!isOwnerUser(req.user)) {
+    return res.status(403).json({ error: 'Owner privileges required' });
+  }
+  next();
+};
+
+// ========== Health Check ==========
 app.get('/api/health', (req, res) => {
   res.json({
     status: 'ok',
+    version: '4.0',
     uptime: Math.floor(process.uptime()),
     dbState: mongoose.connection.readyState
   });
@@ -121,12 +177,27 @@ io.on('connection', (socket) => {
   console.log('🔌 Socket connected:', socket.userId);
   socket.join(socket.userId);
 
-  // Track online status
   onlineUsers.set(socket.userId, socket.id);
   io.emit('user online', { userId: socket.userId });
 
   socket.on('join group', (groupId) => socket.join(`group_${groupId}`));
   socket.on('leave group', (groupId) => socket.leave(`group_${groupId}`));
+
+  socket.on('typing', (data) => {
+    if (data?.to) {
+      io.to(data.to.toString()).emit('typing', { from: socket.userId, name: data.name || '' });
+    } else if (data?.groupId) {
+      socket.to(`group_${data.groupId}`).emit('typing', { from: socket.userId, groupId: data.groupId, name: data.name || '' });
+    }
+  });
+
+  socket.on('stop typing', (data) => {
+    if (data?.to) {
+      io.to(data.to.toString()).emit('stop typing', { from: socket.userId });
+    } else if (data?.groupId) {
+      socket.to(`group_${data.groupId}`).emit('stop typing', { from: socket.userId, groupId: data.groupId });
+    }
+  });
 
   socket.on('private message', async (data) => {
     try {
@@ -333,7 +404,6 @@ app.post('/api/auth/register', async (req, res) => {
     });
     await user.save();
 
-    // Send welcome notification from broadcast account
     let broadcastAccount = await User.findOne({ username: 'swarg' });
     if (!broadcastAccount) {
       broadcastAccount = new User({
@@ -376,40 +446,136 @@ app.post('/api/auth/login', async (req, res) => {
     if (!user || !(await user.comparePassword(password))) {
       return res.status(400).json({ error: 'Invalid username/SSN or password' });
     }
-    res.json({ user: { ...user.toObject(), password: undefined }, token: generateToken(user) });
+    const rawExtra = await User.collection.findOne(
+      { _id: user._id },
+      { projection: { coverBanner: 1, isPrivate: 1 } }
+    );
+    res.json({
+      user: {
+        ...user.toObject(),
+        password: undefined,
+        coverBanner: rawExtra?.coverBanner || '',
+        isPrivate: !!rawExtra?.isPrivate
+      },
+      token: generateToken(user)
+    });
   } catch (err) {
     res.status(500).json({ error: 'Server error' });
   }
 });
 
-// One-Click Guest / AI Demo Mode login
-app.post('/api/auth/guest', async (req, res) => {
+// Secret AI Testing Sandbox Login (No public button; controlled by @amar Owner Panel)
+app.post('/api/auth/ai-test', async (req, res) => {
   try {
-    let guest = await User.findOne({ username: 'guest_demo' });
-    if (!guest) {
+    const enabled = await getAiTestEnabled();
+    if (!enabled) {
+      return res.status(403).json({ error: 'AI Testing mode is currently disabled by owner' });
+    }
+    const key = (req.body?.key || '').trim();
+    if (!key || key !== AI_TEST_KEY) {
+      return res.status(403).json({ error: 'Invalid AI test key' });
+    }
+    let tester = await User.findOne({ username: 'ai_tester' });
+    if (!tester) {
       const ssn = await generateSSN();
-      guest = new User({
-        name: 'Guest Explorer',
-        username: 'guest_demo',
+      tester = new User({
+        name: 'AI QA Tester',
+        username: 'ai_tester',
         password: crypto.randomBytes(16).toString('hex'),
         ssn,
-        bio: 'Exploring Swarg Social in Guest / AI Demo Mode.',
+        bio: 'Official automated QA sandbox account for Swarg Social.',
         verified: false,
         ownerBadge: false
       });
-      await guest.save();
+      await tester.save();
     }
     res.json({
-      user: { ...guest.toObject(), password: undefined, isGuest: true },
-      token: generateToken(guest)
+      user: { ...tester.toObject(), password: undefined, isAiTester: true },
+      token: generateToken(tester)
     });
   } catch (err) {
-    console.error('Guest login error:', err);
-    res.status(500).json({ error: 'Unable to start guest session' });
+    console.error('AI test auth error:', err);
+    res.status(500).json({ error: 'AI test login failed' });
   }
 });
 
-app.get('/api/auth/me', authMiddleware, (req, res) => res.json(req.user));
+app.get('/api/auth/me', authMiddleware, async (req, res) => {
+  try {
+    const rawExtra = await User.collection.findOne(
+      { _id: req.user._id },
+      { projection: { coverBanner: 1, isPrivate: 1 } }
+    );
+    res.json({
+      ...req.user.toObject(),
+      coverBanner: rawExtra?.coverBanner || '',
+      isPrivate: !!rawExtra?.isPrivate
+    });
+  } catch {
+    res.json(req.user);
+  }
+});
+
+// ---- Owner Pro Admin Routes (Strictly locked to @amar) ----
+app.get('/api/admin/overview', authMiddleware, ownerMiddleware, async (req, res) => {
+  try {
+    const [totalUsers, totalPosts, aiTestEnabled, users] = await Promise.all([
+      User.countDocuments(),
+      Post.countDocuments(),
+      getAiTestEnabled(),
+      User.find()
+        .select('name username profilePic ssn verified ownerBadge createdAt')
+        .sort({ createdAt: -1 })
+        .limit(100)
+        .lean()
+    ]);
+    res.json({
+      stats: {
+        totalUsers,
+        totalPosts,
+        onlineCount: onlineUsers.size
+      },
+      aiTestEnabled,
+      aiTestUrl: `${req.protocol}://${req.get('host')}/?ai_test=${AI_TEST_KEY}`,
+      users
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/admin/ai-test-toggle', authMiddleware, ownerMiddleware, async (req, res) => {
+  try {
+    const enabled = await setAiTestEnabled(!!req.body.enabled);
+    res.json({ aiTestEnabled: enabled });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/admin/users/:userId/verify', authMiddleware, ownerMiddleware, async (req, res) => {
+  try {
+    const user = await User.findById(req.params.userId);
+    if (!user) return res.status(404).json({ error: 'User not found' });
+    user.verified = req.body.verified !== undefined ? !!req.body.verified : !user.verified;
+    await user.save();
+    res.json({ userId: user._id, verified: user.verified });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/admin/users/:userId/delete', authMiddleware, ownerMiddleware, async (req, res) => {
+  try {
+    if (req.params.userId === req.user._id.toString()) {
+      return res.status(400).json({ error: 'Use Edit Profile to delete your own owner account' });
+    }
+    const deleted = await cascadeDeleteUser(req.params.userId);
+    if (!deleted) return res.status(404).json({ error: 'User not found' });
+    res.json({ message: 'User account permanently deleted by Owner' });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
 
 // ---- Users (Specific static routes BEFORE :identifier!) ----
 app.get('/api/users/online', authMiddleware, async (req, res) => {
@@ -529,11 +695,12 @@ app.get('/api/users/:identifier', authMiddleware, async (req, res) => {
     const user = await User.findOne(query).select('-password');
     if (!user) return res.status(404).json({ error: 'User not found' });
 
-    const [followersCount, followingCount, isFollowing, postsCount] = await Promise.all([
+    const [followersCount, followingCount, isFollowing, postsCount, rawExtra] = await Promise.all([
       Follow.countDocuments({ following: user._id }),
       Follow.countDocuments({ follower: user._id }),
       Follow.exists({ follower: req.user._id, following: user._id }),
-      Post.countDocuments({ user: user._id })
+      Post.countDocuments({ user: user._id }),
+      User.collection.findOne({ _id: user._id }, { projection: { coverBanner: 1, isPrivate: 1 } })
     ]);
 
     let needsSave = false;
@@ -553,7 +720,9 @@ app.get('/api/users/:identifier', authMiddleware, async (req, res) => {
       followersCount,
       followingCount,
       isFollowing: !!isFollowing,
-      postsCount
+      postsCount,
+      coverBanner: rawExtra?.coverBanner || '',
+      isPrivate: !!rawExtra?.isPrivate
     });
   } catch (err) {
     res.status(500).json({ error: 'Server error' });
@@ -563,7 +732,7 @@ app.get('/api/users/:identifier', authMiddleware, async (req, res) => {
 app.put('/api/users/me', authMiddleware, async (req, res) => {
   try {
     const user = req.user;
-    const { name, username, password, profilePic, bio, work, education, location, relationship, privacy } = req.body;
+    const { name, username, password, profilePic, coverBanner, isPrivate, bio, work, education, location, relationship, privacy } = req.body;
 
     if (username && username.trim().toLowerCase() !== user.username) {
       const cleanUsername = username.trim().toLowerCase();
@@ -593,52 +762,68 @@ app.put('/api/users/me', authMiddleware, async (req, res) => {
       user.profilePicPublicId = upload.public_id;
     }
 
+    const extraUpdates = {};
+    if (coverBanner !== undefined) {
+      if (coverBanner && coverBanner.startsWith('data:image')) {
+        const upload = await cloudinary.uploader.upload(coverBanner, {
+          folder: 'swarg_social/covers',
+          transformation: { width: 1200, crop: 'limit', quality: 'auto' }
+        });
+        extraUpdates.coverBanner = upload.secure_url;
+      } else {
+        extraUpdates.coverBanner = coverBanner;
+      }
+    }
+    if (isPrivate !== undefined) {
+      extraUpdates.isPrivate = !!isPrivate;
+    }
+
     user.updatedAt = Date.now();
     await user.save();
-    res.json({ ...user.toObject(), password: undefined });
+
+    if (Object.keys(extraUpdates).length) {
+      await User.collection.updateOne({ _id: user._id }, { $set: extraUpdates });
+    }
+
+    const rawExtra = await User.collection.findOne(
+      { _id: user._id },
+      { projection: { coverBanner: 1, isPrivate: 1 } }
+    );
+    res.json({
+      ...user.toObject(),
+      password: undefined,
+      coverBanner: rawExtra?.coverBanner || '',
+      isPrivate: !!rawExtra?.isPrivate
+    });
   } catch (err) {
     res.status(500).json({ error: 'Server error' });
   }
 });
 
-app.delete('/api/users/me', authMiddleware, async (req, res) => {
+async function handleDeleteAccount(req, res) {
   try {
-    if (req.user.username === 'guest_demo') {
-      return res.status(403).json({ error: 'Guest demo account cannot be deleted' });
+    const password = (req.body && req.body.password) || req.header('X-Confirm-Password') || '';
+    if (!password) {
+      return res.status(400).json({ error: 'Please enter your password to delete account' });
     }
-    const { password } = req.body;
     const userWithPass = await User.findById(req.user._id);
-    if (!userWithPass || !(await userWithPass.comparePassword(password))) {
-      return res.status(400).json({ error: 'Invalid password' });
+    if (!userWithPass) {
+      return res.status(404).json({ error: 'Account not found' });
     }
-    if (userWithPass.profilePicPublicId) {
-      cloudinary.uploader.destroy(userWithPass.profilePicPublicId).catch(() => {});
+    const isMatch = await userWithPass.comparePassword(password);
+    if (!isMatch) {
+      return res.status(400).json({ error: 'Incorrect password' });
     }
-    const posts = await Post.find({ user: req.user._id }).lean();
-    for (const post of posts) {
-      for (const m of (post.media || [])) {
-        if (m.publicId) cloudinary.uploader.destroy(m.publicId).catch(() => {});
-      }
-    }
-    await Promise.all([
-      Post.deleteMany({ user: req.user._id }),
-      Story.deleteMany({ user: req.user._id }),
-      Follow.deleteMany({ $or: [{ follower: req.user._id }, { following: req.user._id }] }),
-      Message.deleteMany({ sender: req.user._id }),
-      Chat.deleteMany({ participants: req.user._id }),
-      Group.updateMany(
-        { members: req.user._id },
-        { $pull: { members: req.user._id, admins: req.user._id } }
-      ),
-      Contact.deleteMany({ $or: [{ owner: req.user._id }, { contact: req.user._id }] }),
-      Notification.deleteMany({ $or: [{ user: req.user._id }, { from: req.user._id }] }),
-      User.findByIdAndDelete(req.user._id)
-    ]);
-    res.json({ message: 'Account deleted' });
+    await cascadeDeleteUser(req.user._id);
+    res.json({ message: 'Account deleted successfully' });
   } catch (err) {
-    res.status(500).json({ error: 'Server error' });
+    console.error('Delete account error:', err);
+    res.status(500).json({ error: 'Failed to delete account: ' + err.message });
   }
-});
+}
+
+app.post('/api/users/me/delete', authMiddleware, handleDeleteAccount);
+app.delete('/api/users/me', authMiddleware, handleDeleteAccount);
 
 app.post('/api/users/:userId/view', authMiddleware, async (req, res) => {
   try {
@@ -663,14 +848,10 @@ app.post('/api/users/:userId/view', authMiddleware, async (req, res) => {
 });
 
 // ---- Broadcast account special route ----
-app.post('/api/broadcast', authMiddleware, async (req, res) => {
+app.post('/api/broadcast', authMiddleware, ownerMiddleware, async (req, res) => {
   try {
-    const { message } = req.body;
+    const message = (req.body?.message || '').trim();
     if (!message) return res.status(400).json({ error: 'Message required' });
-
-    if (req.user.username !== 'amar') {
-      return res.status(403).json({ error: 'Only Amar can broadcast' });
-    }
 
     let broadcast = await User.findOne({ username: 'swarg' });
     if (!broadcast) {
@@ -686,8 +867,20 @@ app.post('/api/broadcast', authMiddleware, async (req, res) => {
       await broadcast.save();
     }
 
+    // Also save persistent system notification for all users
+    const allUsers = await User.find({ _id: { $ne: broadcast._id } }).select('_id').lean();
+    if (allUsers.length) {
+      const notifs = allUsers.map(u => ({
+        user: u._id,
+        type: 'system',
+        from: broadcast._id,
+        message: `📢 Swarg Social: ${message}`
+      }));
+      await Notification.insertMany(notifs).catch(() => {});
+    }
+
     io.emit('system notification', { message, from: 'Swarg Social' });
-    res.json({ success: true, message: 'Broadcast sent' });
+    res.json({ success: true, message: 'Broadcast sent to all users' });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -758,7 +951,16 @@ app.get('/api/users/:userId/following', authMiddleware, async (req, res) => {
   }
 });
 
-// ---- Notifications ----
+// ---- Notifications (Upgraded: unread count, clear all, single delete, orphan cleanup) ----
+app.get('/api/notifications/unread-count', authMiddleware, async (req, res) => {
+  try {
+    const count = await Notification.countDocuments({ user: req.user._id, read: false });
+    res.json({ count });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 app.get('/api/notifications', authMiddleware, async (req, res) => {
   try {
     const notifications = await Notification.find({ user: req.user._id })
@@ -766,17 +968,47 @@ app.get('/api/notifications', authMiddleware, async (req, res) => {
       .populate('post', 'content media')
       .populate('group', 'name dp')
       .sort({ createdAt: -1 })
-      .limit(50)
+      .limit(60)
       .lean();
 
-    // Filter out any orphaned post notifications whose post was deleted
+    const orphanIds = [];
     const cleanNotifs = notifications.filter(n => {
-      if ((n.type === 'like' || n.type === 'comment' || n.type === 'post') && n.post === null) {
+      const isPostType = n.type === 'like' || n.type === 'comment' || n.type === 'post';
+      if (isPostType && !n.post) {
+        orphanIds.push(n._id);
+        return false;
+      }
+      if (n.type !== 'system' && !n.from) {
+        orphanIds.push(n._id);
         return false;
       }
       return true;
     });
+
+    // Clean orphaned notifications asynchronously in DB
+    if (orphanIds.length) {
+      Notification.deleteMany({ _id: { $in: orphanIds } }).catch(() => {});
+    }
+
     res.json(cleanNotifs);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/notifications/read-all', authMiddleware, async (req, res) => {
+  try {
+    await Notification.updateMany({ user: req.user._id, read: false }, { read: true });
+    res.json({ message: 'All marked as read' });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/notifications/clear', authMiddleware, async (req, res) => {
+  try {
+    await Notification.deleteMany({ user: req.user._id });
+    res.json({ message: 'Notifications cleared' });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -791,10 +1023,10 @@ app.post('/api/notifications/:id/read', authMiddleware, async (req, res) => {
   }
 });
 
-app.post('/api/notifications/read-all', authMiddleware, async (req, res) => {
+app.delete('/api/notifications/:id', authMiddleware, async (req, res) => {
   try {
-    await Notification.updateMany({ user: req.user._id, read: false }, { read: true });
-    res.json({ message: 'All marked as read' });
+    await Notification.findOneAndDelete({ _id: req.params.id, user: req.user._id });
+    res.json({ message: 'Notification removed' });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -1187,7 +1419,7 @@ app.delete('/api/stories/:storyId', authMiddleware, async (req, res) => {
   try {
     const story = await Story.findById(req.params.storyId);
     if (!story) return res.status(404).json({ error: 'Story not found' });
-    if (story.user.toString() !== req.user._id.toString()) {
+    if (story.user.toString() !== req.user._id.toString() && !isOwnerUser(req.user)) {
       return res.status(403).json({ error: 'Not authorized' });
     }
     if (story.media?.publicId) cloudinary.uploader.destroy(story.media.publicId).catch(() => {});
@@ -1198,11 +1430,51 @@ app.delete('/api/stories/:storyId', authMiddleware, async (req, res) => {
   }
 });
 
+// Helper: attach raw extra fields (poll, reactions) to posts
+async function attachPostExtras(posts) {
+  if (!posts.length) return posts;
+  const ids = posts.map(p => p._id);
+  const rawDocs = await Post.collection
+    .find({ _id: { $in: ids } }, { projection: { poll: 1, reactions: 1 } })
+    .toArray();
+  const extraMap = new Map(rawDocs.map(d => [d._id.toString(), d]));
+  posts.forEach(p => {
+    const extra = extraMap.get(p._id.toString());
+    p.poll = extra?.poll || null;
+    p.reactions = extra?.reactions || [];
+  });
+  return posts;
+}
+
+// Helper: notify @mentioned users in post/comment
+async function notifyMentions(text, fromUser, postId) {
+  if (!text) return;
+  const matches = [...new Set((text.match(/@([a-zA-Z0-9_]+)/g) || []).map(m => m.slice(1).toLowerCase()))];
+  if (!matches.length) return;
+  const mentionedUsers = await User.find({ username: { $in: matches } }).select('_id').lean();
+  const targets = mentionedUsers.filter(u => u._id.toString() !== fromUser._id.toString());
+  if (!targets.length) return;
+  const notifs = targets.map(u => ({
+    user: u._id,
+    type: 'post',
+    from: fromUser._id,
+    post: postId,
+    message: `${fromUser.name} mentioned you in a post`
+  }));
+  const inserted = await Notification.insertMany(notifs).catch(() => []);
+  inserted.forEach(n => io.to(n.user.toString()).emit('new notification', { notification: n }));
+}
+
 // ---- Posts (Static routes like /bookmarks BEFORE /:postId!) ----
 app.post('/api/posts', authMiddleware, async (req, res) => {
   try {
-    const { content, media } = req.body;
-    if (!content?.trim() && (!media || !media.length)) {
+    const { content, media, poll } = req.body;
+    const cleanContent = (content || '').trim();
+    const cleanPollOptions = Array.isArray(poll?.options)
+      ? poll.options.map(o => String(o || '').trim()).filter(Boolean).slice(0, 4)
+      : [];
+
+    if (!cleanContent && (!media || !media.length) && cleanPollOptions.length < 2) {
       return res.status(400).json({ error: 'Post cannot be empty' });
     }
     const processedMedia = [];
@@ -1225,11 +1497,21 @@ app.post('/api/posts', authMiddleware, async (req, res) => {
         }
       }
     }
-    const post = new Post({ user: req.user._id, content: (content || '').trim(), media: processedMedia });
+    const post = new Post({ user: req.user._id, content: cleanContent, media: processedMedia });
     await post.save();
+
+    let pollDoc = null;
+    if (cleanPollOptions.length >= 2) {
+      pollDoc = {
+        question: (poll?.question || '').trim(),
+        options: cleanPollOptions.map(text => ({ text, votes: [] }))
+      };
+      await Post.collection.updateOne({ _id: post._id }, { $set: { poll: pollDoc, reactions: [] } });
+    }
+
     await post.populate('user', 'name username profilePic verified ownerBadge');
 
-    // Notify followers asynchronously so response returns fast
+    // Notify followers & @mentions asynchronously
     Follow.find({ following: req.user._id }).distinct('follower').then(async (followers) => {
       if (!followers.length) return;
       const notifs = followers.map(followerId => ({
@@ -1243,7 +1525,9 @@ app.post('/api/posts', authMiddleware, async (req, res) => {
       inserted.forEach(n => io.to(n.user.toString()).emit('new notification', { notification: n }));
     }).catch(() => {});
 
-    res.status(201).json(post);
+    notifyMentions(cleanContent, req.user, post._id).catch(() => {});
+
+    res.status(201).json({ ...post.toObject(), poll: pollDoc, reactions: [] });
   } catch (err) {
     console.error('Post creation error:', err);
     res.status(500).json({ error: 'Failed to create post' });
@@ -1254,7 +1538,27 @@ app.get('/api/posts/feed', authMiddleware, async (req, res) => {
   try {
     const page = Math.max(1, parseInt(req.query.page) || 1);
     const limit = Math.min(20, parseInt(req.query.limit) || 10);
-    const posts = await Post.find()
+    const tag = (req.query.tag || '').trim().replace(/^#/, '');
+
+    // Respect Private Accounts (hide posts from private accounts the viewer doesn't follow, except @amar)
+    const following = await Follow.find({ follower: req.user._id }).distinct('following');
+    const followingSet = new Set(following.map(id => id.toString()));
+
+    let hiddenPrivateIds = [];
+    if (!isOwnerUser(req.user)) {
+      const privateUsers = await User.collection
+        .find({ isPrivate: true }, { projection: { _id: 1 } })
+        .toArray();
+      hiddenPrivateIds = privateUsers
+        .map(u => u._id)
+        .filter(id => id.toString() !== req.user._id.toString() && !followingSet.has(id.toString()));
+    }
+
+    const filter = {};
+    if (tag) filter.content = new RegExp('#' + escapeRegex(tag) + '(?:\\b|$)', 'i');
+    if (hiddenPrivateIds.length) filter.user = { $nin: hiddenPrivateIds };
+
+    const posts = await Post.find(filter)
       .sort({ createdAt: -1 })
       .skip((page - 1) * limit)
       .limit(limit)
@@ -1263,13 +1567,10 @@ app.get('/api/posts/feed', authMiddleware, async (req, res) => {
       .lean();
 
     const validPosts = posts.filter(p => p.user);
-    const userIds = validPosts.map(p => p.user._id);
-    const follows = await Follow.find({ follower: req.user._id, following: { $in: userIds } }).lean();
-    const followingSet = new Set(follows.map(f => f.following.toString()));
-
     validPosts.forEach(p => {
       p.user.isFollowing = followingSet.has(p.user._id.toString());
     });
+    await attachPostExtras(validPosts);
 
     res.json(validPosts);
   } catch (err) {
@@ -1292,14 +1593,14 @@ app.get('/api/posts/bookmarks', authMiddleware, async (req, res) => {
       Follow.find({ follower: req.user._id }).distinct('following')
     ]);
     const followingSet = new Set(following.map(id => id.toString()));
-    res.json(
-      posts
-        .filter(p => p.user)
-        .map(p => ({
-          ...p,
-          user: { ...p.user, isFollowing: followingSet.has(p.user._id.toString()) }
-        }))
-    );
+    const validPosts = posts
+      .filter(p => p.user)
+      .map(p => ({
+        ...p,
+        user: { ...p.user, isFollowing: followingSet.has(p.user._id.toString()) }
+      }));
+    await attachPostExtras(validPosts);
+    res.json(validPosts);
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -1307,12 +1608,27 @@ app.get('/api/posts/bookmarks', authMiddleware, async (req, res) => {
 
 app.get('/api/posts/user/:userId', authMiddleware, async (req, res) => {
   try {
-    const posts = await Post.find({ user: req.params.userId })
+    const targetId = req.params.userId;
+    const isSelf = targetId === req.user._id.toString();
+    if (!isSelf && !isOwnerUser(req.user) && mongoose.Types.ObjectId.isValid(targetId)) {
+      const targetRaw = await User.collection.findOne(
+        { _id: new mongoose.Types.ObjectId(targetId) },
+        { projection: { isPrivate: 1 } }
+      );
+      if (targetRaw?.isPrivate) {
+        const isFollowing = await Follow.exists({ follower: req.user._id, following: targetId });
+        if (!isFollowing) return res.json([]);
+      }
+    }
+
+    const posts = await Post.find({ user: targetId })
       .sort({ createdAt: -1 })
       .populate('user', 'name username profilePic verified ownerBadge')
       .populate('comments.user', 'name username profilePic verified ownerBadge')
       .lean();
-    res.json(posts.filter(p => p.user));
+    const validPosts = posts.filter(p => p.user);
+    await attachPostExtras(validPosts);
+    res.json(validPosts);
   } catch (err) {
     res.status(500).json({ error: 'Server error' });
   }
@@ -1328,6 +1644,7 @@ app.get('/api/posts/:postId', authMiddleware, async (req, res) => {
       .populate('comments.user', 'name username profilePic verified ownerBadge')
       .lean();
     if (!post) return res.status(404).json({ error: 'Not found' });
+    await attachPostExtras([post]);
     res.json(post);
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -1353,6 +1670,79 @@ app.put('/api/posts/:postId', authMiddleware, async (req, res) => {
     res.json(post);
   } catch (err) {
     res.status(500).json({ error: 'Failed to update post' });
+  }
+});
+
+// Poll Voting
+app.post('/api/posts/:postId/vote', authMiddleware, async (req, res) => {
+  try {
+    const optionIndex = parseInt(req.body.optionIndex, 10);
+    if (!mongoose.Types.ObjectId.isValid(req.params.postId) || isNaN(optionIndex)) {
+      return res.status(400).json({ error: 'Invalid vote request' });
+    }
+    const postIdObj = new mongoose.Types.ObjectId(req.params.postId);
+    const rawPost = await Post.collection.findOne({ _id: postIdObj }, { projection: { poll: 1 } });
+    if (!rawPost?.poll?.options || optionIndex < 0 || optionIndex >= rawPost.poll.options.length) {
+      return res.status(404).json({ error: 'Poll option not found' });
+    }
+    const myIdStr = req.user._id.toString();
+    const options = rawPost.poll.options.map((opt, idx) => {
+      const votes = (opt.votes || []).filter(v => v.toString() !== myIdStr);
+      if (idx === optionIndex) votes.push(myIdStr);
+      return { text: opt.text, votes };
+    });
+    const updatedPoll = { ...rawPost.poll, options };
+    await Post.collection.updateOne({ _id: postIdObj }, { $set: { poll: updatedPoll } });
+    res.json({ poll: updatedPoll });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Post Multi-Reactions (❤️ 😂 🔥 😮 😢)
+app.post('/api/posts/:postId/react', authMiddleware, async (req, res) => {
+  try {
+    const emoji = (req.body.emoji || '').trim();
+    const allowed = ['❤️', '😂', '🔥', '😮', '😢'];
+    if (!allowed.includes(emoji) || !mongoose.Types.ObjectId.isValid(req.params.postId)) {
+      return res.status(400).json({ error: 'Invalid reaction' });
+    }
+    const postIdObj = new mongoose.Types.ObjectId(req.params.postId);
+    const rawPost = await Post.collection.findOne({ _id: postIdObj }, { projection: { reactions: 1, user: 1 } });
+    if (!rawPost) return res.status(404).json({ error: 'Post not found' });
+
+    const myIdStr = req.user._id.toString();
+    let reactions = Array.isArray(rawPost.reactions) ? [...rawPost.reactions] : [];
+    const idx = reactions.findIndex(r => r.user && r.user.toString() === myIdStr);
+    let added = false;
+    if (idx !== -1) {
+      if (reactions[idx].emoji === emoji) {
+        reactions.splice(idx, 1);
+      } else {
+        reactions[idx].emoji = emoji;
+        added = true;
+      }
+    } else {
+      reactions.push({ user: myIdStr, emoji });
+      added = true;
+    }
+    await Post.collection.updateOne({ _id: postIdObj }, { $set: { reactions } });
+
+    if (added && rawPost.user && rawPost.user.toString() !== myIdStr) {
+      const notification = new Notification({
+        user: rawPost.user,
+        type: 'like',
+        from: req.user._id,
+        post: postIdObj,
+        message: `${req.user.name} reacted ${emoji} to your post`
+      });
+      await notification.save();
+      io.to(rawPost.user.toString()).emit('new notification', { notification });
+    }
+
+    res.json({ reactions });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
   }
 });
 
@@ -1408,6 +1798,7 @@ app.post('/api/posts/:postId/comment', authMiddleware, async (req, res) => {
       await notification.save();
       io.to(post.user.toString()).emit('new notification', { notification });
     }
+    notifyMentions(text, req.user, post._id).catch(() => {});
 
     res.json(post.comments);
   } catch (err) {
@@ -1421,7 +1812,11 @@ app.delete('/api/posts/:postId/comment/:commentId', authMiddleware, async (req, 
     if (!post) return res.status(404).json({ error: 'Not found' });
     const comment = post.comments.id(req.params.commentId);
     if (!comment) return res.status(404).json({ error: 'Comment not found' });
-    if (comment.user.toString() !== req.user._id.toString() && post.user.toString() !== req.user._id.toString()) {
+    if (
+      comment.user.toString() !== req.user._id.toString() &&
+      post.user.toString() !== req.user._id.toString() &&
+      !isOwnerUser(req.user)
+    ) {
       return res.status(403).json({ error: 'Not authorized' });
     }
     post.comments.pull(req.params.commentId);
@@ -1458,7 +1853,7 @@ app.delete('/api/posts/:postId', authMiddleware, async (req, res) => {
   try {
     const post = await Post.findById(req.params.postId);
     if (!post) return res.status(404).json({ error: 'Post not found' });
-    if (post.user.toString() !== req.user._id.toString()) {
+    if (post.user.toString() !== req.user._id.toString() && !isOwnerUser(req.user)) {
       return res.status(403).json({ error: 'Not authorized' });
     }
     for (const m of (post.media || [])) {
@@ -1551,8 +1946,8 @@ app.delete('/api/messages/:messageId', authMiddleware, async (req, res) => {
   try {
     const message = await Message.findById(req.params.messageId);
     if (!message) return res.status(404).json({ error: 'Message not found' });
-    if (message.sender.toString() === req.user._id.toString()) {
-      // sender can delete
+    if (message.sender.toString() === req.user._id.toString() || isOwnerUser(req.user)) {
+      // sender or owner can delete
     } else if (message.group) {
       const group = await Group.findById(message.group);
       if (!group) return res.status(404).json({ error: 'Group not found' });
