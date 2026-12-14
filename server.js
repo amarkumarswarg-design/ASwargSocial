@@ -77,21 +77,31 @@ if (webpush && VAPID_PUBLIC_KEY && VAPID_PRIVATE_KEY) {
 }
 
 async function sendPushToUser(userId, { title = 'Swarg Social', body = '', url = '/', tag = 'swarg-push' } = {}) {
-  if (!pushEnabled || !webpush || !userId) return;
+  if (!pushEnabled || !webpush || !userId) {
+    return { totalSubs: 0, sent: 0, failed: 0, errors: ['Push not enabled on server'] };
+  }
   try {
     const uid = typeof userId === 'string' && mongoose.Types.ObjectId.isValid(userId)
       ? new mongoose.Types.ObjectId(userId)
       : userId;
     const rawUser = await User.collection.findOne({ _id: uid }, { projection: { pushSubscriptions: 1 } });
     const subs = Array.isArray(rawUser?.pushSubscriptions) ? rawUser.pushSubscriptions : [];
-    if (!subs.length) return;
+    if (!subs.length) {
+      return { totalSubs: 0, sent: 0, failed: 0, errors: ['No subscribed device found for this account'] };
+    }
 
     const payload = JSON.stringify({ title, body, url, tag });
     const deadEndpoints = [];
+    let sent = 0;
+    let failed = 0;
+    const errors = [];
     await Promise.all(subs.map(async (sub) => {
       try {
         await webpush.sendNotification(sub, payload, { TTL: 86400 });
+        sent += 1;
       } catch (err) {
+        failed += 1;
+        errors.push((err && (err.statusCode ? `${err.statusCode}: ${err.body || err.message}` : err.message)) || 'Unknown push error');
         if (err && (err.statusCode === 404 || err.statusCode === 410)) {
           if (sub.endpoint) deadEndpoints.push(sub.endpoint);
         }
@@ -103,8 +113,10 @@ async function sendPushToUser(userId, { title = 'Swarg Social', body = '', url =
         { $pull: { pushSubscriptions: { endpoint: { $in: deadEndpoints } } } }
       ).catch(() => {});
     }
+    return { totalSubs: subs.length, sent, failed, errors };
   } catch (err) {
     console.error('Web Push send error:', err.message);
+    return { totalSubs: 0, sent: 0, failed: 1, errors: [err.message] };
   }
 }
 
@@ -240,17 +252,43 @@ app.post('/api/push/subscribe', authMiddleware, async (req, res) => {
   }
 });
 
+app.get('/api/push/status', authMiddleware, async (req, res) => {
+  try {
+    const rawUser = await User.collection.findOne({ _id: req.user._id }, { projection: { pushSubscriptions: 1 } });
+    const count = Array.isArray(rawUser?.pushSubscriptions) ? rawUser.pushSubscriptions.length : 0;
+    res.json({ pushEnabled, subscribedDevices: count });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 app.post('/api/push/test', authMiddleware, async (req, res) => {
   try {
     if (!pushEnabled) {
       return res.status(400).json({ error: 'VAPID keys not configured on server yet' });
     }
-    await sendPushToUser(req.user._id, {
+    const delaySec = Math.min(15, Math.max(0, parseInt(req.body?.delaySeconds || 0, 10) || 0));
+    if (delaySec > 0) {
+      const rawUser = await User.collection.findOne({ _id: req.user._id }, { projection: { pushSubscriptions: 1 } });
+      const count = Array.isArray(rawUser?.pushSubscriptions) ? rawUser.pushSubscriptions.length : 0;
+      if (!count) {
+        return res.status(400).json({ error: 'Device not subscribed yet. Please tap Chrome Alerts again or refresh.' });
+      }
+      setTimeout(() => {
+        sendPushToUser(req.user._id, {
+          title: 'Swarg Social 🔔',
+          body: `Background Push Test (${delaySec}s delay) — working even with Chrome closed!`,
+          tag: 'swarg-test-delayed'
+        }).catch(() => {});
+      }, delaySec * 1000);
+      return res.json({ scheduled: true, delaySeconds: delaySec, subscribedDevices: count });
+    }
+    const result = await sendPushToUser(req.user._id, {
       title: 'Swarg Social 🔔',
       body: 'Background Chrome push notifications are working!',
       tag: 'swarg-test'
     });
-    res.json({ sent: true });
+    res.json(result);
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
