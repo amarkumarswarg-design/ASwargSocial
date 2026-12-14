@@ -491,6 +491,324 @@ async function showBrowserSystemNotification(title, body, tag = 'swarg-alert') {
   } catch {}
 }
 
+
+// ========== PWA 1-Click Install Prompt ==========
+let deferredInstallPrompt = null;
+
+function isStandaloneMode() {
+  return window.matchMedia('(display-mode: standalone)').matches || window.navigator.standalone === true;
+}
+
+window.addEventListener('beforeinstallprompt', (e) => {
+  e.preventDefault();
+  deferredInstallPrompt = e;
+  if (!isStandaloneMode() && sessionStorage.getItem('swarg_install_dismissed') !== '1') {
+    document.getElementById('install-app-banner')?.classList.remove('hidden');
+  }
+  document.getElementById('settings-install-app-item')?.classList.remove('hidden');
+});
+
+window.addEventListener('appinstalled', () => {
+  deferredInstallPrompt = null;
+  document.getElementById('install-app-banner')?.classList.add('hidden');
+  document.getElementById('settings-install-app-item')?.classList.add('hidden');
+  showToast('Swarg Social installed on your device! 🎉', 'success');
+});
+
+function dismissInstallBanner() {
+  sessionStorage.setItem('swarg_install_dismissed', '1');
+  document.getElementById('install-app-banner')?.classList.add('hidden');
+}
+
+async function triggerPwaInstall() {
+  if (deferredInstallPrompt) {
+    deferredInstallPrompt.prompt();
+    const choice = await deferredInstallPrompt.userChoice;
+    deferredInstallPrompt = null;
+    if (choice?.outcome === 'accepted') {
+      document.getElementById('install-app-banner')?.classList.add('hidden');
+    }
+  } else {
+    showPopup(
+      'Install Swarg Social',
+      'Open Chrome menu (⋮) at top right and tap "Add to Home screen" → "Install" to use Swarg Social as a full-screen app!'
+    );
+  }
+}
+
+// ========== Voice Notes (MediaRecorder) ==========
+let mediaRecorder = null;
+let audioChunks = [];
+let voiceTimerInterval = null;
+let voiceSeconds = 0;
+
+async function startVoiceRecording() {
+  if (!activeChat || !socket) return;
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    return showToast('Voice recording is not supported on this browser.', 'warning');
+  }
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    audioChunks = [];
+    voiceSeconds = 0;
+    mediaRecorder = new MediaRecorder(stream);
+    mediaRecorder.ondataavailable = (e) => {
+      if (e.data && e.data.size > 0) audioChunks.push(e.data);
+    };
+    mediaRecorder.start();
+
+    document.getElementById('voice-recording-bar')?.classList.remove('hidden');
+    const timerEl = document.getElementById('voice-timer-text');
+    if (timerEl) timerEl.textContent = '0:00';
+    clearInterval(voiceTimerInterval);
+    voiceTimerInterval = setInterval(() => {
+      voiceSeconds += 1;
+      const m = Math.floor(voiceSeconds / 60);
+      const s = String(voiceSeconds % 60).padStart(2, '0');
+      if (timerEl) timerEl.textContent = `${m}:${s}`;
+      if (voiceSeconds >= 90) stopAndSendVoiceRecording();
+    }, 1000);
+  } catch (err) {
+    showToast('Microphone permission denied.', 'error');
+  }
+}
+
+function cancelVoiceRecording() {
+  clearInterval(voiceTimerInterval);
+  if (mediaRecorder) {
+    mediaRecorder.onstop = null;
+    try { mediaRecorder.stop(); } catch {}
+    mediaRecorder.stream?.getTracks().forEach(t => t.stop());
+    mediaRecorder = null;
+  }
+  audioChunks = [];
+  document.getElementById('voice-recording-bar')?.classList.add('hidden');
+}
+
+function stopAndSendVoiceRecording() {
+  clearInterval(voiceTimerInterval);
+  if (!mediaRecorder) return;
+  mediaRecorder.onstop = () => {
+    const blob = new Blob(audioChunks, { type: mediaRecorder.mimeType || 'audio/webm' });
+    mediaRecorder.stream?.getTracks().forEach(t => t.stop());
+    mediaRecorder = null;
+    document.getElementById('voice-recording-bar')?.classList.add('hidden');
+    if (blob.size < 500) return;
+
+    const reader = new FileReader();
+    reader.onloadend = () => {
+      const dataUrl = reader.result;
+      if (!dataUrl || !activeChat || !socket) return;
+      appendMessageToChat({
+        _pending: true,
+        sender: currentUser,
+        content: '',
+        media: [{ url: dataUrl, type: 'audio' }],
+        createdAt: new Date().toISOString()
+      });
+      if (activeChat.type === 'private') {
+        socket.emit('private message', { to: activeChat.id, content: '', media: [{ url: dataUrl, type: 'audio' }] });
+      } else {
+        socket.emit('group message', { groupId: activeChat.id, content: '', media: [{ url: dataUrl, type: 'audio' }] });
+      }
+    };
+    reader.readAsDataURL(blob);
+  };
+  try { mediaRecorder.stop(); } catch {}
+}
+
+// ========== WebRTC Audio & Video Calling ==========
+let peerConn = null;
+let localStream = null;
+let activeCallPeerId = null;
+let activeCallType = 'audio';
+let pendingIncomingOffer = null;
+let callTimerInterval = null;
+let callSeconds = 0;
+let isCallMuted = false;
+let isCamOff = false;
+let ringtoneInterval = null;
+
+const RTC_CONFIG = {
+  iceServers: [
+    { urls: 'stun:stun.l.google.com:19302' },
+    { urls: 'stun:stun1.l.google.com:19302' }
+  ]
+};
+
+function startRingtone() {
+  stopRingtone();
+  playNotificationSound();
+  ringtoneInterval = setInterval(playNotificationSound, 2200);
+}
+
+function stopRingtone() {
+  clearInterval(ringtoneInterval);
+  ringtoneInterval = null;
+}
+
+function showCallOverlay({ name, avatar, status, isIncoming, isVideo }) {
+  const overlay = document.getElementById('call-overlay');
+  document.getElementById('call-peer-name').textContent = name || 'Swarg User';
+  document.getElementById('call-status-text').textContent = status || 'Connecting...';
+  document.getElementById('call-avatar-box').innerHTML = getAvatarHtml({ name, profilePic: avatar }, 84);
+  document.getElementById('call-accept-btn').classList.toggle('hidden', !isIncoming);
+  document.getElementById('call-cam-btn').classList.toggle('hidden', !isVideo);
+  document.getElementById('remote-video').classList.toggle('hidden', !isVideo);
+  document.getElementById('local-video').classList.toggle('hidden', !isVideo);
+  overlay.classList.remove('hidden');
+}
+
+function startCallDurationTimer() {
+  stopRingtone();
+  callSeconds = 0;
+  clearInterval(callTimerInterval);
+  callTimerInterval = setInterval(() => {
+    callSeconds += 1;
+    const m = String(Math.floor(callSeconds / 60)).padStart(2, '0');
+    const s = String(callSeconds % 60).padStart(2, '0');
+    const el = document.getElementById('call-status-text');
+    if (el) el.textContent = `${m}:${s}`;
+  }, 1000);
+}
+
+async function createPeerConnection(peerId) {
+  peerConn = new RTCPeerConnection(RTC_CONFIG);
+  peerConn.onicecandidate = (e) => {
+    if (e.candidate && socket) {
+      socket.emit('call:ice', { to: peerId, candidate: e.candidate });
+    }
+  };
+  peerConn.ontrack = (e) => {
+    const remoteVid = document.getElementById('remote-video');
+    if (remoteVid && e.streams[0]) {
+      remoteVid.srcObject = e.streams[0];
+      remoteVid.classList.remove('hidden');
+    }
+  };
+  peerConn.onconnectionstatechange = () => {
+    if (peerConn && (peerConn.connectionState === 'disconnected' || peerConn.connectionState === 'failed')) {
+      cleanupCallState();
+    }
+  };
+  return peerConn;
+}
+
+async function startOutgoingCall(callType = 'audio') {
+  if (!activeChat || activeChat.type !== 'private' || !socket) return;
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    return showToast('Calling is not supported on this browser.', 'warning');
+  }
+  activeCallPeerId = activeChat.id;
+  activeCallType = callType;
+  isCallMuted = false;
+  isCamOff = false;
+  try {
+    localStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: callType === 'video' });
+    const localVid = document.getElementById('local-video');
+    if (localVid && callType === 'video') localVid.srcObject = localStream;
+
+    showCallOverlay({
+      name: activeChat.user?.name || 'User',
+      avatar: activeChat.user?.profilePic || '',
+      status: 'Calling...',
+      isIncoming: false,
+      isVideo: callType === 'video'
+    });
+    startRingtone();
+
+    const pc = await createPeerConnection(activeCallPeerId);
+    localStream.getTracks().forEach(t => pc.addTrack(t, localStream));
+    const offer = await pc.createOffer();
+    await pc.setLocalDescription(offer);
+
+    socket.emit('call:offer', {
+      to: activeCallPeerId,
+      offer,
+      callType,
+      callerName: currentUser.name,
+      callerAvatar: currentUser.profilePic || ''
+    });
+  } catch (err) {
+    cleanupCallState();
+    showToast('Camera/Mic permission required for calls.', 'error');
+  }
+}
+
+async function acceptIncomingCall() {
+  if (!pendingIncomingOffer || !socket) return;
+  const { from, offer, callType } = pendingIncomingOffer;
+  pendingIncomingOffer = null;
+  document.getElementById('call-accept-btn')?.classList.add('hidden');
+  document.getElementById('call-status-text').textContent = 'Connecting...';
+  stopRingtone();
+  try {
+    localStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: callType === 'video' });
+    const localVid = document.getElementById('local-video');
+    if (localVid && callType === 'video') localVid.srcObject = localStream;
+
+    const pc = await createPeerConnection(from);
+    localStream.getTracks().forEach(t => pc.addTrack(t, localStream));
+    await pc.setRemoteDescription(new RTCSessionDescription(offer));
+    const answer = await pc.createAnswer();
+    await pc.setLocalDescription(answer);
+    socket.emit('call:answer', { to: from, answer });
+    startCallDurationTimer();
+  } catch (err) {
+    endActiveCall();
+    showToast('Failed to access microphone/camera.', 'error');
+  }
+}
+
+function toggleCallMute() {
+  if (!localStream) return;
+  isCallMuted = !isCallMuted;
+  localStream.getAudioTracks().forEach(t => (t.enabled = !isCallMuted));
+  const btn = document.getElementById('call-mute-btn');
+  if (btn) {
+    btn.classList.toggle('active', isCallMuted);
+    btn.innerHTML = `<i class="fas fa-microphone${isCallMuted ? '-slash' : ''}"></i>`;
+  }
+}
+
+function toggleCallCamera() {
+  if (!localStream) return;
+  isCamOff = !isCamOff;
+  localStream.getVideoTracks().forEach(t => (t.enabled = !isCamOff));
+  const btn = document.getElementById('call-cam-btn');
+  if (btn) {
+    btn.classList.toggle('active', isCamOff);
+    btn.innerHTML = `<i class="fas fa-video${isCamOff ? '-slash' : ''}"></i>`;
+  }
+}
+
+function endActiveCall() {
+  if (activeCallPeerId && socket) {
+    socket.emit('call:end', { to: activeCallPeerId, reason: 'ended' });
+  }
+  cleanupCallState();
+}
+
+function cleanupCallState() {
+  stopRingtone();
+  clearInterval(callTimerInterval);
+  pendingIncomingOffer = null;
+  activeCallPeerId = null;
+  if (peerConn) {
+    try { peerConn.close(); } catch {}
+    peerConn = null;
+  }
+  if (localStream) {
+    localStream.getTracks().forEach(t => t.stop());
+    localStream = null;
+  }
+  const rv = document.getElementById('remote-video');
+  const lv = document.getElementById('local-video');
+  if (rv) rv.srcObject = null;
+  if (lv) lv.srcObject = null;
+  document.getElementById('call-overlay')?.classList.add('hidden');
+}
+
 // ========== Socket.io ==========
 function connectSocket() {
   if (!token || typeof io === 'undefined') return;
@@ -632,6 +950,45 @@ function connectSocket() {
 
   socket.on('message reaction', ({ messageId, reactions }) => {
     updateMessageReactionsDom(messageId, reactions);
+  });
+
+  socket.on('call:offer', (data) => {
+    if (!data?.from || !data?.offer) return;
+    if (activeCallPeerId) {
+      socket.emit('call:end', { to: data.from, reason: 'busy' });
+      return;
+    }
+    activeCallPeerId = data.from;
+    activeCallType = data.callType || 'audio';
+    pendingIncomingOffer = data;
+    showCallOverlay({
+      name: data.callerName || 'Incoming Call',
+      avatar: data.callerAvatar || '',
+      status: data.callType === 'video' ? 'Incoming Video Call...' : 'Incoming Voice Call...',
+      isIncoming: true,
+      isVideo: data.callType === 'video'
+    });
+    startRingtone();
+  });
+
+  socket.on('call:answer', async (data) => {
+    if (!peerConn || !data?.answer) return;
+    try {
+      await peerConn.setRemoteDescription(new RTCSessionDescription(data.answer));
+      startCallDurationTimer();
+    } catch {}
+  });
+
+  socket.on('call:ice', async (data) => {
+    if (!peerConn || !data?.candidate) return;
+    try {
+      await peerConn.addIceCandidate(new RTCIceCandidate(data.candidate));
+    } catch {}
+  });
+
+  socket.on('call:end', () => {
+    cleanupCallState();
+    showToast('Call ended', 'info');
   });
 }
 
@@ -1209,9 +1566,30 @@ function openStoryViewer(encodedStory) {
   document.getElementById('story-username').innerHTML = `${escapeHtml(currentStory.user?.name || 'User')} ${renderBadges(currentStory.user)}`;
   document.getElementById('story-image-container').innerHTML = `<img src="${escapeHtml(currentStory.media?.url || '')}" alt="Story">`;
   document.getElementById('story-likes').textContent = (currentStory.viewers || []).length;
-  const canDelete = String(currentStory.user?._id) === String(currentUser._id) || isOwner();
+  const isOwnStory = String(currentStory.user?._id) === String(currentUser._id);
+  const canDelete = isOwnStory || isOwner();
   document.getElementById('delete-story').classList.toggle('hidden', !canDelete);
+  document.getElementById('story-reply-bar')?.classList.toggle('hidden', isOwnStory);
+  document.getElementById('story-reply-input').value = '';
   document.getElementById('story-viewer-modal').classList.add('active');
+}
+
+async function sendStoryReply() {
+  if (!currentStory) return;
+  const input = document.getElementById('story-reply-input');
+  const text = input?.value.trim();
+  if (!text) return;
+  try {
+    await apiFetch(`/api/stories/${currentStory._id}/reply`, {
+      method: 'POST',
+      body: JSON.stringify({ text })
+    });
+    input.value = '';
+    document.getElementById('story-viewer-modal').classList.remove('active');
+    showToast('Story reply sent to DM!', 'success');
+  } catch (err) {
+    showToast(err.message, 'error');
+  }
 }
 
 async function likeCurrentStory() {
@@ -1773,6 +2151,7 @@ async function loadSearchView() {
       <i class="fas fa-search"></i>
       <input type="text" id="global-search-input" placeholder="Search people by name, @username, or SSN...">
     </div>
+    <div id="trending-container"></div>
     <div id="suggestions-container"></div>
     <div id="search-results">${renderSkeletons(3)}</div>
   `;
@@ -1784,10 +2163,24 @@ async function loadSearchView() {
   });
 
   try {
-    const [suggestions, allUsers] = await Promise.all([
+    const [trending, suggestions, allUsers] = await Promise.all([
+      apiFetch('/api/posts/trending').catch(() => ({ hashtags: [], topPosts: [] })),
       apiFetch('/api/users/suggestions').catch(() => []),
       apiFetch('/api/users/all?page=1').catch(() => [])
     ]);
+
+    const trendBox = document.getElementById('trending-container');
+    if (trendBox && (trending.hashtags?.length || trending.topPosts?.length)) {
+      const tagsHtml = (trending.hashtags || []).map(h =>
+        `<span class="trending-chip" onclick="filterByTag('${escapeHtml(h.tag)}')">#${escapeHtml(h.tag)} (${h.count})</span>`
+      ).join('');
+      trendBox.innerHTML = `
+        <div class="trending-box">
+          <h4 style="font-size:0.9rem;"><i class="fas fa-fire" style="color:#f59e0b;margin-right:6px;"></i>Trending on Swarg</h4>
+          ${tagsHtml ? `<div class="trending-chips">${tagsHtml}</div>` : '<p style="font-size:0.78rem;color:var(--text-secondary);margin-top:6px;">Use #hashtags in your posts to trend here!</p>'}
+        </div>
+      `;
+    }
 
     const sugBox = document.getElementById('suggestions-container');
     if (sugBox && suggestions.length) {
@@ -2134,11 +2527,26 @@ async function openOwnerPanel() {
     const data = await apiFetch('/api/admin/overview');
     ownerUsersCache = data.users || [];
     body.innerHTML = `
-      <div class="owner-stats-grid">
+      <div class="owner-stats-grid" style="grid-template-columns:repeat(2,1fr);">
         <div class="owner-stat-box"><strong>${data.stats?.totalUsers || 0}</strong><span>Total Users</span></div>
         <div class="owner-stat-box"><strong>${data.stats?.totalPosts || 0}</strong><span>Total Posts</span></div>
+        <div class="owner-stat-box"><strong>${data.stats?.totalMessages || 0}</strong><span>Total Messages</span></div>
         <div class="owner-stat-box"><strong>${data.stats?.onlineCount || 0}</strong><span>Online Now</span></div>
       </div>
+
+      ${data.topPosts?.length ? `
+        <div class="owner-section">
+          <h4><i class="fas fa-chart-line" style="color:#38bdf8;"></i> Top Engaging Posts</h4>
+          ${data.topPosts.map(tp => `
+            <div style="display:flex;justify-content:space-between;align-items:center;padding:6px 0;border-bottom:1px solid var(--border);font-size:0.8rem;">
+              <div style="min-width:0;padding-right:8px;">
+                <strong>@${escapeHtml(tp.username)}</strong>: <span style="color:var(--text-secondary);">${escapeHtml(tp.preview)}</span>
+              </div>
+              <span style="color:var(--primary-light);font-weight:700;flex-shrink:0;">🔥 ${tp.engagement}</span>
+            </div>
+          `).join('')}
+        </div>
+      ` : ''}
 
       <div class="owner-section">
         <h4><i class="fas fa-robot" style="color:var(--primary-light);"></i> Secret AI QA Testing Access</h4>
@@ -2200,6 +2608,7 @@ function renderOwnerUsersList(filterText = '') {
           <button type="button" class="btn-secondary" style="padding:5px 9px;font-size:0.74rem;" title="Toggle Verified Blue Tick" onclick="ownerToggleVerify('${u._id}', ${!u.verified}, false)">
             <i class="fas fa-check-circle" style="color:${u.verified ? '#0095F6' : 'var(--text-secondary)'};"></i>
           </button>
+          ${!isSelf ? `<button type="button" class="btn-secondary" style="padding:5px 9px;font-size:0.74rem;" title="${u.suspended ? 'Unsuspend User' : 'Suspend User'}" onclick="ownerToggleSuspend('${u._id}', ${!u.suspended})"><i class="fas fa-ban" style="color:${u.suspended ? '#ef4444' : 'var(--text-secondary)'};"></i></button>` : ''}
           ${!isSelf ? `<button type="button" class="delete-post-btn" title="Delete User Account" onclick="ownerDeleteUser('${u._id}', '${escapeHtml(u.username)}', false)"><i class="fas fa-trash"></i></button>` : ''}
         </div>
       </div>
@@ -2257,6 +2666,21 @@ async function ownerToggleVerify(userId, verified, fromProfile = false) {
       if (target) target.verified = verified;
       renderOwnerUsersList(document.getElementById('owner-user-filter')?.value || '');
     }
+  } catch (err) {
+    showToast(err.message, 'error');
+  }
+}
+
+async function ownerToggleSuspend(userId, suspended) {
+  try {
+    await apiFetch(`/api/admin/users/${userId}/suspend`, {
+      method: 'POST',
+      body: JSON.stringify({ suspended })
+    });
+    const target = ownerUsersCache.find(u => String(u._id) === String(userId));
+    if (target) target.suspended = suspended;
+    renderOwnerUsersList(document.getElementById('owner-user-filter')?.value || '');
+    showToast(suspended ? 'Account suspended!' : 'Account unsuspended!', 'success');
   } catch (err) {
     showToast(err.message, 'error');
   }
@@ -2512,7 +2936,14 @@ async function openPrivateChat(user, chatId = null) {
     titleHtml: `${escapeHtml(user.name)} ${renderBadges(user)}`,
     subtitleText: isOnline ? 'Online' : 'Offline',
     subtitleColor: isOnline ? '#10b981' : 'var(--text-secondary)',
-    rightBtnHtml: `<button type="button" class="btn-icon" style="margin-left:auto;" onclick="closeActiveChat(); loadProfile('${user._id}')" title="View Profile"><i class="fas fa-user"></i></button>`
+    rightBtnHtml: `
+      <div style="margin-left:auto;display:flex;align-items:center;gap:2px;">
+        <button type="button" class="btn-icon" onclick="startOutgoingCall('audio')" title="Voice Call"><i class="fas fa-phone"></i></button>
+        <button type="button" class="btn-icon" onclick="startOutgoingCall('video')" title="Video Call"><i class="fas fa-video"></i></button>
+        <button type="button" class="btn-icon" id="chat-disappear-btn" onclick="toggleChatDisappearing()" title="24h Disappearing Messages"><i class="fas fa-clock"></i></button>
+        <button type="button" class="btn-icon" onclick="cycleChatWallpaper()" title="Chat Wallpaper"><i class="fas fa-image"></i></button>
+      </div>
+    `
   });
 
   try {
@@ -2579,10 +3010,18 @@ function renderChatWindowShell({ avatarHtml, titleHtml, subtitleText, subtitleCo
 
         <div class="chat-messages" id="chat-messages-box">${renderSkeletons(2)}</div>
         <div class="typing-indicator hidden" id="chat-typing-indicator"></div>
+        <div class="voice-recording-bar hidden" id="voice-recording-bar">
+          <span><span class="voice-dot"></span>Recording <strong id="voice-timer-text">0:00</strong></span>
+          <div style="display:flex;gap:8px;">
+            <button type="button" class="btn-secondary" style="padding:4px 10px;font-size:0.75rem;" onclick="cancelVoiceRecording()">Cancel</button>
+            <button type="button" class="btn-primary" style="padding:4px 12px;font-size:0.75rem;" onclick="stopAndSendVoiceRecording()">Send Voice</button>
+          </div>
+        </div>
 
         <div class="chat-input-area">
           <input type="file" id="chat-media-input" accept="image/*" hidden onchange="sendChatImage(event)">
           <input type="text" id="chat-text-input" placeholder="Type a message..." autocomplete="off">
+          <button type="button" class="btn-icon" onclick="startVoiceRecording()" title="Voice Message"><i class="fas fa-microphone"></i></button>
           <button type="button" class="btn-icon" onclick="document.getElementById('chat-media-input').click()" title="Send Image"><i class="fas fa-image"></i></button>
           <button type="button" id="send-chat" onclick="sendChatMessage()" aria-label="Send"><i class="fas fa-paper-plane"></i></button>
         </div>
@@ -2598,6 +3037,45 @@ function renderChatWindowShell({ avatarHtml, titleHtml, subtitleText, subtitleCo
     }
   });
   input?.addEventListener('input', emitTypingSignal);
+  applySavedChatWallpaper();
+}
+
+const CHAT_WALLPAPERS = ['', 'wp-stars', 'wp-ocean', 'wp-sunset'];
+function applySavedChatWallpaper() {
+  const box = document.getElementById('chat-messages-box');
+  if (!box || !activeChat) return;
+  const wp = localStorage.getItem(`swarg_wp_${activeChat.id}`) || '';
+  box.classList.remove('wp-stars', 'wp-ocean', 'wp-sunset');
+  if (wp) box.classList.add(wp);
+}
+
+function cycleChatWallpaper() {
+  if (!activeChat) return;
+  const cur = localStorage.getItem(`swarg_wp_${activeChat.id}`) || '';
+  const next = CHAT_WALLPAPERS[(CHAT_WALLPAPERS.indexOf(cur) + 1) % CHAT_WALLPAPERS.length];
+  localStorage.setItem(`swarg_wp_${activeChat.id}`, next);
+  applySavedChatWallpaper();
+  showToast(next ? `Wallpaper changed!` : 'Default wallpaper', 'success');
+}
+
+async function toggleChatDisappearing() {
+  if (!activeChat || activeChat.type !== 'private') return;
+  if (!activeChat.chatId) {
+    return showToast('Send a first message before enabling 24h disappearing mode.', 'info');
+  }
+  const next = !activeChat.disappearing24h;
+  try {
+    const res = await apiFetch(`/api/chats/${activeChat.chatId}/disappearing`, {
+      method: 'POST',
+      body: JSON.stringify({ enabled: next })
+    });
+    activeChat.disappearing24h = !!res.disappearing24h;
+    const btn = document.getElementById('chat-disappear-btn');
+    if (btn) btn.style.color = activeChat.disappearing24h ? '#10b981' : '';
+    showToast(activeChat.disappearing24h ? '⏱️ 24h Disappearing Messages ON' : 'Disappearing Messages OFF', 'success');
+  } catch (err) {
+    showToast(err.message, 'error');
+  }
 }
 
 function emitTypingSignal() {
@@ -2688,7 +3166,12 @@ function appendMessageToChat(m, scroll = true) {
   const isOwn = String(m.sender?._id || m.sender) === String(currentUser._id);
   const canDelete = isOwn || isOwner();
   const isRead = Array.isArray(m.readBy) && m.readBy.length > 1;
-  const mediaHtml = (m.media || []).map(item => `<img src="${escapeHtml(item.url)}" style="max-width:100%;max-height:240px;border-radius:12px;margin-top:4px;display:block;">`).join('');
+  const mediaHtml = (m.media || []).map(item => {
+    if (item.type === 'audio') {
+      return `<audio controls src="${escapeHtml(item.url)}" class="chat-audio-player"></audio>`;
+    }
+    return `<img src="${escapeHtml(item.url)}" style="max-width:100%;max-height:240px;border-radius:12px;margin-top:4px;display:block;">`;
+  }).join('');
 
   const div = document.createElement('div');
   div.className = `message ${isOwn ? 'own' : ''}`;

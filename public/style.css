@@ -1587,3 +1587,146 @@ body.chat-fullscreen .chat-input-area {
   gap: 4px;
   flex-shrink: 0;
 }
+
+/* v6.0 PRO: Voice Notes, WebRTC Calls, Trending & Chat Wallpapers */
+.voice-recording-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 14px;
+  background: rgba(239, 68, 68, 0.16);
+  border-top: 1px solid rgba(239, 68, 68, 0.4);
+  font-size: 0.85rem;
+  color: #fca5a5;
+  flex-shrink: 0;
+}
+.voice-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: #ef4444;
+  display: inline-block;
+  margin-right: 6px;
+  animation: pulseDot 1s infinite;
+}
+@keyframes pulseDot {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.4; transform: scale(0.8); }
+}
+.chat-audio-player {
+  width: 220px;
+  max-width: 100%;
+  height: 36px;
+  margin-top: 4px;
+  border-radius: 20px;
+}
+
+/* Chat Wallpapers */
+.chat-messages.wp-stars {
+  background: radial-gradient(circle at 20% 20%, rgba(99, 102, 241, 0.22), transparent 50%),
+              radial-gradient(circle at 80% 75%, rgba(236, 72, 153, 0.18), transparent 55%),
+              #080b18;
+}
+.chat-messages.wp-ocean {
+  background: linear-gradient(160deg, #06283d, #0a192f, #0d2137);
+}
+.chat-messages.wp-sunset {
+  background: linear-gradient(160deg, #2d142c, #510a32, #1b1128);
+}
+
+/* Trending Hashtags */
+.trending-box {
+  background: var(--card-bg);
+  border: 1px solid var(--border);
+  border-radius: 20px;
+  padding: 14px;
+  margin-bottom: 14px;
+}
+.trending-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 8px;
+}
+.trending-chip {
+  background: rgba(99, 102, 241, 0.18);
+  border: 1px solid rgba(99, 102, 241, 0.4);
+  color: var(--primary-light);
+  border-radius: 20px;
+  padding: 5px 12px;
+  font-size: 0.8rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+.trending-chip:hover { background: var(--primary); color: #fff; }
+
+/* WebRTC Call Overlay */
+.call-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 15000;
+  background: radial-gradient(circle at center, #1e1b4b, #070914);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: space-between;
+  padding: 64px 20px 44px;
+  color: #fff;
+}
+.remote-video {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  z-index: 0;
+}
+.local-video {
+  position: absolute;
+  top: 20px;
+  right: 16px;
+  width: 104px;
+  height: 148px;
+  object-fit: cover;
+  border-radius: 16px;
+  border: 2px solid rgba(255, 255, 255, 0.6);
+  z-index: 2;
+  background: #000;
+}
+.call-info-card {
+  position: relative;
+  z-index: 2;
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  text-shadow: 0 2px 10px rgba(0, 0, 0, 0.7);
+}
+.call-info-card h3 { font-size: 1.45rem; }
+.call-info-card p { font-size: 0.92rem; color: rgba(255, 255, 255, 0.8); }
+.call-controls {
+  position: relative;
+  z-index: 2;
+  display: flex;
+  gap: 18px;
+  align-items: center;
+}
+.call-btn {
+  width: 58px;
+  height: 58px;
+  border-radius: 50%;
+  border: none;
+  color: #fff;
+  font-size: 1.25rem;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45);
+}
+.call-btn.accept { background: #10b981; }
+.call-btn.end { background: #ef4444; }
+.call-btn.neutral { background: rgba(255, 255, 255, 0.2); backdrop-filter: blur(8px); }
+.call-btn.neutral.active { background: #6366f1; }
