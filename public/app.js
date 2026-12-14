@@ -82,8 +82,8 @@ function escapeHtml(str) {
 function formatPostText(text) {
   if (!text) return '';
   let safe = escapeHtml(text);
-  safe = safe.replace(/#([a-zA-Z0-9_]+)/g, '<span class="hashtag-link" onclick="event.stopPropagation(); filterByTag(\'$1\')">#$1</span>');
-  safe = safe.replace(/@([a-zA-Z0-9_]+)/g, '<span class="mention-link" onclick="event.stopPropagation(); openProfileByUsername(\'$1\')">@$1</span>');
+  safe = safe.replace(/(^|[^&\w])#([a-zA-Z0-9_]+)/g, '$1<span class="hashtag-link" onclick="event.stopPropagation(); filterByTag(\'$2\')">#$2</span>');
+  safe = safe.replace(/(^|[^&\w.])@([a-zA-Z0-9_]+)/g, '$1<span class="mention-link" onclick="event.stopPropagation(); openProfileByUsername(\'$2\')">@$2</span>');
   return safe;
 }
 
