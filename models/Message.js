@@ -1,18 +1,21 @@
 const mongoose = require('mongoose');
 
+const mediaItemSchema = new mongoose.Schema({
+  url: { type: String },
+  publicId: { type: String },
+  type: { type: String },
+  name: { type: String },
+  size: { type: Number },
+  mime: { type: String },
+  duration: { type: Number }
+}, { _id: false });
+
 const messageSchema = new mongoose.Schema({
   chat: { type: mongoose.Schema.Types.ObjectId, ref: 'Chat' },
   group: { type: mongoose.Schema.Types.ObjectId, ref: 'Group' },
   sender: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
   content: { type: String, trim: true },
-  media: [{
-    url: String,
-    publicId: String,
-    type: String,
-    name: String,
-    size: Number,
-    mime: String
-  }],
+  media: [mediaItemSchema],
   readBy: [{ type: mongoose.Schema.Types.ObjectId, ref: 'User' }],
   createdAt: { type: Date, default: Date.now }
 });
