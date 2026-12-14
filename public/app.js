@@ -461,6 +461,7 @@ async function initApp() {
       if (res.ok && data.token && data.user) {
         token = data.token;
         localStorage.setItem('token', token);
+        localStorage.setItem('swarg_user', JSON.stringify(data.user));
         currentUser = data.user;
         enterMainApp();
         showToast('AI QA Sandbox active (@ai_tester)', 'success');
@@ -474,19 +475,40 @@ async function initApp() {
   }
 
   if (token) {
+    // Instantly hydrate cached user so refresh never flashes Login or spinner
     try {
+      const cached = JSON.parse(localStorage.getItem('swarg_user') || 'null');
+      if (cached && cached._id) {
+        currentUser = cached;
+        enterMainApp();
+      } else {
+        showLoading();
+      }
+    } catch {
       showLoading();
-      const user = await apiFetch('/api/auth/me');
-      currentUser = user;
+    }
+
+    try {
+      const freshUser = await apiFetch('/api/auth/me');
+      const hadCached = Boolean(currentUser && currentUser._id);
+      currentUser = freshUser;
+      localStorage.setItem('swarg_user', JSON.stringify(freshUser));
       hideLoading();
-      enterMainApp();
+      if (!hadCached) {
+        enterMainApp();
+      } else {
+        // Refresh owner button visibility in case role changed
+        document.getElementById('header-owner-btn')?.classList.toggle('hidden', !isOwner());
+        document.getElementById('settings-owner-panel-item')?.classList.toggle('hidden', !isOwner());
+      }
       if (joinGroupId) {
         window.history.replaceState({}, document.title, window.location.pathname);
         showToast('Open Chats → Groups to view your group invite.', 'info');
       }
-    } catch {
+    } catch (err) {
       hideLoading();
-      showAuthScreen();
+      // Only kick to login if token was actually rejected (apiFetch handles 401 -> logout)
+      if (!token) showAuthScreen();
     }
   } else {
     showAuthScreen();
@@ -535,6 +557,7 @@ function logout(silent = false) {
   currentUser = null;
   activeChat = null;
   localStorage.removeItem('token');
+  localStorage.removeItem('swarg_user');
   if (socket) {
     socket.disconnect();
     socket = null;
@@ -586,6 +609,7 @@ function bindStaticListeners() {
       if (!res.ok) throw new Error(data.error || 'Login failed');
       token = data.token;
       localStorage.setItem('token', token);
+      localStorage.setItem('swarg_user', JSON.stringify(data.user));
       currentUser = data.user;
       enterMainApp();
     } catch (err) {
@@ -651,6 +675,7 @@ function bindStaticListeners() {
       if (!res.ok) throw new Error(data.error || 'Registration failed');
       token = data.token;
       localStorage.setItem('token', token);
+      localStorage.setItem('swarg_user', JSON.stringify(data.user));
       currentUser = data.user;
       document.getElementById('ssn-value').textContent = data.user.ssn;
       document.getElementById('ssn-display').classList.remove('hidden');
@@ -681,6 +706,8 @@ function bindStaticListeners() {
     pendingPostMedia = [];
     document.getElementById('post-content').value = '';
     document.getElementById('post-media-preview').innerHTML = '';
+    const visSel = document.getElementById('post-visibility');
+    if (visSel) visSel.value = 'public';
     document.getElementById('poll-builder').classList.add('hidden');
     document.querySelectorAll('.poll-opt-input').forEach(inp => (inp.value = ''));
     document.getElementById('create-post-modal').classList.add('active');
@@ -1078,6 +1105,7 @@ function renderPostCard(post) {
           </div>
         </div>
         <div class="post-header-actions" onclick="event.stopPropagation()">
+          ${isOwn ? `<button type="button" class="visibility-pill-btn ${post.visibility === 'private' ? 'is-private' : ''}" id="vis-btn-${post._id}" title="Tap to switch Public / Private" onclick="togglePostVisibility('${post._id}', '${post.visibility === 'private' ? 'public' : 'private'}')">${post.visibility === 'private' ? '<i class="fas fa-lock"></i> Private' : '<i class="fas fa-globe-asia"></i> Public'}</button>` : ''}
           ${isOwn ? `<button type="button" class="edit-post-btn" title="Edit Post" onclick="openEditPostModal('${post._id}')"><i class="fas fa-pen"></i></button>` : ''}
           ${canDelete ? `<button type="button" class="delete-post-btn" title="Delete Post" onclick="deletePost('${post._id}')"><i class="fas fa-trash"></i></button>` : ''}
         </div>
@@ -1247,7 +1275,8 @@ async function submitNewPost() {
   btn.disabled = true;
   try {
     showLoading();
-    const payload = { content, media: pendingPostMedia };
+    const visibility = document.getElementById('post-visibility')?.value || 'public';
+    const payload = { content, media: pendingPostMedia, visibility };
     if (pollOptions.length >= 2) payload.poll = { options: pollOptions };
     await apiFetch('/api/posts', { method: 'POST', body: JSON.stringify(payload) });
     hideLoading();
@@ -1268,6 +1297,8 @@ async function openEditPostModal(postId) {
   try {
     const post = await apiFetch(`/api/posts/${postId}`);
     document.getElementById('edit-post-content').value = post.content || '';
+    const visSel = document.getElementById('edit-post-visibility');
+    if (visSel) visSel.value = post.visibility === 'private' ? 'private' : 'public';
     document.getElementById('edit-post-modal').classList.add('active');
   } catch (err) {
     showToast(err.message, 'error');
@@ -1277,15 +1308,44 @@ async function openEditPostModal(postId) {
 async function saveEditedPost() {
   if (!currentEditPostId) return;
   const content = document.getElementById('edit-post-content').value.trim();
+  const visibility = document.getElementById('edit-post-visibility')?.value || 'public';
   try {
     await apiFetch(`/api/posts/${currentEditPostId}`, {
       method: 'PUT',
-      body: JSON.stringify({ content })
+      body: JSON.stringify({ content, visibility })
     });
     const el = document.getElementById(`post-content-${currentEditPostId}`);
     if (el) el.innerHTML = formatPostText(content);
+    updateVisibilityButtonUi(currentEditPostId, visibility);
     document.getElementById('edit-post-modal').classList.remove('active');
     showToast('Post updated!', 'success');
+  } catch (err) {
+    showToast(err.message, 'error');
+  }
+}
+
+function updateVisibilityButtonUi(postId, visibility) {
+  const btn = document.getElementById(`vis-btn-${postId}`);
+  if (!btn) return;
+  const isPriv = visibility === 'private';
+  btn.classList.toggle('is-private', isPriv);
+  btn.innerHTML = isPriv ? '<i class="fas fa-lock"></i> Private' : '<i class="fas fa-globe-asia"></i> Public';
+  btn.setAttribute('onclick', `togglePostVisibility('${postId}', '${isPriv ? 'public' : 'private'}')`);
+}
+
+async function togglePostVisibility(postId, nextVisibility) {
+  try {
+    const res = await apiFetch(`/api/posts/${postId}/visibility`, {
+      method: 'POST',
+      body: JSON.stringify({ visibility: nextVisibility })
+    });
+    updateVisibilityButtonUi(postId, res.visibility);
+    showToast(
+      res.visibility === 'private'
+        ? '🔒 Post is now Private (Only you can see it)'
+        : '🌍 Post is now Public (Visible to everyone)',
+      'success'
+    );
   } catch (err) {
     showToast(err.message, 'error');
   }

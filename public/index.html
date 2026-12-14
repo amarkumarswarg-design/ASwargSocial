@@ -9,9 +9,18 @@
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.2/css/all.min.css">
   <link href="https://cdnjs.cloudflare.com/ajax/libs/cropperjs/1.5.13/cropper.min.css" rel="stylesheet">
-  <link rel="stylesheet" href="/style.css?v=4.0">
+  <link rel="stylesheet" href="/style.css?v=4.1">
 </head>
 <body>
+  <script>
+    (function() {
+      try {
+        var t = localStorage.getItem('swarg_theme');
+        if (t === 'light') document.body.classList.add('theme-light');
+        if (t === 'midnight') document.body.classList.add('theme-midnight');
+      } catch (e) {}
+    })();
+  </script>
   <div id="app">
     <!-- Loading Overlay -->
     <div id="loading" class="loading hidden">
@@ -21,8 +30,8 @@
     <!-- Toast Notifications -->
     <div id="toast-container" class="toast-container" aria-live="polite"></div>
 
-    <!-- Auth Container (Clean Login & Register — No Public Guest Bypass) -->
-    <div id="auth-container" class="auth-container">
+    <!-- Auth Container (Hidden by default to prevent login flash on refresh) -->
+    <div id="auth-container" class="auth-container hidden">
       <div class="auth-card glass-card">
         <h1 class="logo">Swarg Social</h1>
         <p class="auth-subtitle">Connect, share, and chat in real time</p>
@@ -143,6 +152,19 @@
         </button>
       </nav>
     </div>
+    <script>
+      (function() {
+        try {
+          var hasToken = !!localStorage.getItem('token');
+          var hasAiKey = window.location.search.indexOf('ai_test=') !== -1;
+          if (hasToken || hasAiKey) {
+            document.getElementById('main-container').classList.remove('hidden');
+          } else {
+            document.getElementById('auth-container').classList.remove('hidden');
+          }
+        } catch (e) {}
+      })();
+    </script>
 
     <!-- Modals -->
     <div id="followers-modal" class="modal">
@@ -190,6 +212,13 @@
         </div>
         <div class="modal-body">
           <textarea id="edit-post-content" class="modal-textarea" rows="5" placeholder="Update your post..."></textarea>
+          <div class="visibility-select-row" style="margin-top:12px;">
+            <label for="edit-post-visibility"><i class="fas fa-eye"></i> Who can see this post?</label>
+            <select id="edit-post-visibility" class="visibility-select">
+              <option value="public">🌍 Public (Everyone)</option>
+              <option value="private">🔒 Private (Only Me)</option>
+            </select>
+          </div>
         </div>
         <div class="modal-footer">
           <button type="button" id="save-edit-post" class="btn-primary" style="width:100%;">Save Changes</button>
@@ -310,6 +339,13 @@
         <div class="modal-body">
           <textarea id="post-content" placeholder="What's on your mind? Use #hashtags or @mentions..." rows="4"></textarea>
           <div class="media-preview" id="post-media-preview"></div>
+          <div class="visibility-select-row">
+            <label for="post-visibility"><i class="fas fa-globe-asia"></i> Audience</label>
+            <select id="post-visibility" class="visibility-select">
+              <option value="public">🌍 Public (Everyone)</option>
+              <option value="private">🔒 Private (Only Me)</option>
+            </select>
+          </div>
           <div class="create-post-actions" style="display:flex; gap:10px; flex-wrap:wrap;">
             <input type="file" id="post-media" accept="image/*" hidden>
             <button type="button" class="btn-secondary" id="attach-media"><i class="fas fa-image"></i> Add Image</button>
@@ -575,6 +611,6 @@
 
   <script src="/socket.io/socket.io.js"></script>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/cropperjs/1.5.13/cropper.min.js"></script>
-  <script src="/app.js?v=4.0"></script>
+  <script src="/app.js?v=4.1"></script>
 </body>
 </html>

@@ -1515,3 +1515,47 @@ body.chat-fullscreen .chat-input-area {
   .fullscreen-modal { max-width: 100%; max-height: 92vh; }
   .fab { right: 16px; }
 }
+
+/* Per-Post Visibility (Public / Private) */
+.visibility-select-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  background: var(--glass);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: 9px 12px;
+  font-size: 0.85rem;
+  color: var(--text-secondary);
+}
+.visibility-select {
+  background: var(--bg-secondary);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 6px 10px;
+  font-size: 0.84rem;
+  outline: none;
+  cursor: pointer;
+}
+.visibility-pill-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 5px 10px;
+  border-radius: 20px;
+  font-size: 0.72rem;
+  font-weight: 600;
+  border: 1px solid var(--border);
+  background: var(--glass);
+  color: var(--text-secondary);
+  cursor: pointer;
+  transition: var(--transition);
+}
+.visibility-pill-btn:hover { background: var(--glass-hover); color: var(--text); }
+.visibility-pill-btn.is-private {
+  background: rgba(245, 158, 11, 0.16);
+  border-color: rgba(245, 158, 11, 0.5);
+  color: #fbbf24;
+}
