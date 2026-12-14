@@ -541,6 +541,7 @@ let mediaRecorder = null;
 let audioChunks = [];
 let voiceTimerInterval = null;
 let voiceSeconds = 0;
+let voiceStartTime = 0;
 
 async function startVoiceRecording() {
   if (!activeChat || !socket) return;
@@ -551,6 +552,7 @@ async function startVoiceRecording() {
     const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
     audioChunks = [];
     voiceSeconds = 0;
+    voiceStartTime = Date.now();
     const mrOpts = { audioBitsPerSecond: 32000 };
     if (typeof MediaRecorder.isTypeSupported === 'function') {
       if (MediaRecorder.isTypeSupported('audio/webm;codecs=opus')) mrOpts.mimeType = 'audio/webm;codecs=opus';
@@ -594,7 +596,7 @@ function cancelVoiceRecording() {
 function stopAndSendVoiceRecording() {
   clearInterval(voiceTimerInterval);
   if (!mediaRecorder) return;
-  const recordedSecs = Math.max(1, voiceSeconds || 1);
+  const recordedSecs = Math.max(1, voiceStartTime ? Math.round((Date.now() - voiceStartTime) / 1000) : (voiceSeconds || 1));
   mediaRecorder.onstop = () => {
     const blob = new Blob(audioChunks, { type: mediaRecorder.mimeType || 'audio/webm' });
     mediaRecorder.stream?.getTracks().forEach(t => t.stop());
@@ -3304,11 +3306,28 @@ function appendMessageToChat(m, scroll = true) {
   const isRead = Array.isArray(m.readBy) && m.readBy.length > 1;
   const mediaHtml = (m.media || []).map(item => {
     if (item.type === 'audio') {
-      const durTxt = item.duration ? `${Math.floor(item.duration/60)}:${String(item.duration%60).padStart(2,'0')}` : '';
-      const label = item.name
-        ? `<div style="font-size:0.75rem;opacity:0.85;margin-bottom:3px;word-break:break-word;">🎵 ${escapeHtml(item.name)}</div>`
-        : (durTxt ? `<div style="font-size:0.74rem;opacity:0.85;margin-bottom:3px;">🎤 Voice Note · ${durTxt}</div>` : '');
-      return `<div style="margin-top:4px;">${label}<audio controls preload="metadata" src="${escapeHtml(item.url)}" class="chat-audio-player"></audio></div>`;
+      const knownDur = (typeof item.duration === 'number' && item.duration > 0) ? Math.round(item.duration) : 0;
+      const fmtDur = (s) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
+      const totalTxt = knownDur ? fmtDur(knownDur) : '0:00';
+      const titleHtml = item.name
+        ? `<div style="font-size:0.74rem;opacity:0.9;margin-bottom:4px;word-break:break-word;font-weight:600;">🎵 ${escapeHtml(item.name)}</div>`
+        : '';
+      return `<div class="swarg-audio-card" data-known-dur="${knownDur}" style="margin-top:4px;min-width:220px;max-width:270px;">
+        ${titleHtml}
+        <div style="display:flex;align-items:center;gap:10px;background:rgba(0,0,0,0.22);border:1px solid rgba(255,255,255,0.14);border-radius:14px;padding:8px 10px;">
+          <button type="button" class="swarg-audio-play" onclick="toggleSwargAudio(this)" style="width:36px;height:36px;border-radius:50%;border:none;background:#ffffff;color:#4f46e5;font-size:0.95rem;font-weight:700;display:flex;align-items:center;justify-content:center;cursor:pointer;flex-shrink:0;padding-left:2px;">▶</button>
+          <div style="flex:1;min-width:0;">
+            <div class="swarg-audio-track" onclick="seekSwargAudio(event, this)" style="height:6px;background:rgba(255,255,255,0.25);border-radius:99px;overflow:hidden;cursor:pointer;position:relative;margin-bottom:5px;">
+              <div class="swarg-audio-fill" style="height:100%;width:0%;background:#ffffff;border-radius:99px;transition:width 0.1s linear;"></div>
+            </div>
+            <div style="display:flex;align-items:center;justify-content:space-between;font-size:0.72rem;opacity:0.9;font-variant-numeric:tabular-nums;">
+              <span class="swarg-audio-time">0:00 / ${totalTxt}</span>
+              <button type="button" class="swarg-audio-speed" onclick="cycleSwargAudioSpeed(this)" style="background:rgba(255,255,255,0.16);border:none;color:#fff;font-size:0.68rem;font-weight:700;padding:1px 6px;border-radius:8px;cursor:pointer;">1x</button>
+            </div>
+          </div>
+          <audio preload="metadata" src="${escapeHtml(item.url)}" style="display:none;"></audio>
+        </div>
+      </div>`;
     }
     if (item.type === 'file') {
       const sz = item.size ? (item.size > 1048576 ? (item.size/1048576).toFixed(1)+' MB' : Math.max(1, Math.round(item.size/1024))+' KB') : '';
@@ -3340,6 +3359,11 @@ function appendMessageToChat(m, scroll = true) {
     </div>
     <div class="msg-reactions" id="msg-react-${m._id || ''}">${renderMessageReactionsHtml(m.reactions || [])}</div>
   `;
+  div.querySelectorAll('.swarg-audio-card').forEach(card => {
+    const audio = card.querySelector('audio');
+    const btn = card.querySelector('.swarg-audio-play');
+    if (audio && btn) bindSwargAudioEvents(card, audio, btn);
+  });
   box.appendChild(div);
   if (scroll) box.scrollTop = box.scrollHeight;
 }
@@ -3611,3 +3635,100 @@ document.addEventListener('visibilitychange', () => {
     checkPendingIncomingCall();
   }
 });
+
+
+// ========== Custom Chat Audio Player (No Chrome WebM Fake Duration Bug) ==========
+let activeSwargAudio = null;
+
+function formatAudioClock(sec) {
+  const s = Math.max(0, Math.floor(sec || 0));
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+}
+
+function getEffectiveAudioDuration(card, audio) {
+  const known = Number(card?.dataset?.knownDur || 0);
+  if (known > 0) return known;
+  const d = audio?.duration;
+  if (Number.isFinite(d) && d > 0 && d < 36000) return d;
+  return 0;
+}
+
+function bindSwargAudioEvents(card, audio, btn) {
+  if (audio.dataset.bound === '1') return;
+  audio.dataset.bound = '1';
+  const fill = card.querySelector('.swarg-audio-fill');
+  const timeEl = card.querySelector('.swarg-audio-time');
+
+  const updateUI = () => {
+    const dur = getEffectiveAudioDuration(card, audio);
+    const cur = Math.min(audio.currentTime || 0, dur || (audio.currentTime || 0));
+    if (fill) {
+      const pct = dur > 0 ? Math.min(100, (cur / dur) * 100) : 0;
+      fill.style.width = `${pct}%`;
+    }
+    if (timeEl) {
+      timeEl.textContent = `${formatAudioClock(cur)} / ${formatAudioClock(dur)}`;
+    }
+  };
+
+  audio.addEventListener('loadedmetadata', updateUI);
+  audio.addEventListener('timeupdate', updateUI);
+  audio.addEventListener('ended', () => {
+    btn.textContent = '▶';
+    btn.style.paddingLeft = '2px';
+    if (fill) fill.style.width = '0%';
+    const dur = getEffectiveAudioDuration(card, audio);
+    if (timeEl) timeEl.textContent = `0:00 / ${formatAudioClock(dur)}`;
+    if (activeSwargAudio === audio) activeSwargAudio = null;
+  });
+  audio.addEventListener('pause', () => {
+    btn.textContent = '▶';
+    btn.style.paddingLeft = '2px';
+  });
+  audio.addEventListener('play', () => {
+    btn.textContent = '⏸';
+    btn.style.paddingLeft = '0px';
+  });
+}
+
+function toggleSwargAudio(btn) {
+  const card = btn.closest('.swarg-audio-card');
+  const audio = card?.querySelector('audio');
+  if (!audio) return;
+  bindSwargAudioEvents(card, audio, btn);
+
+  if (activeSwargAudio && activeSwargAudio !== audio) {
+    try { activeSwargAudio.pause(); } catch {}
+  }
+
+  if (audio.paused) {
+    activeSwargAudio = audio;
+    audio.play().catch(() => {});
+  } else {
+    audio.pause();
+  }
+}
+
+function seekSwargAudio(e, trackEl) {
+  const card = trackEl.closest('.swarg-audio-card');
+  const audio = card?.querySelector('audio');
+  const btn = card?.querySelector('.swarg-audio-play');
+  if (!audio) return;
+  bindSwargAudioEvents(card, audio, btn);
+  const dur = getEffectiveAudioDuration(card, audio);
+  if (!dur) return;
+  const rect = trackEl.getBoundingClientRect();
+  const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+  try { audio.currentTime = ratio * dur; } catch {}
+}
+
+function cycleSwargAudioSpeed(speedBtn) {
+  const card = speedBtn.closest('.swarg-audio-card');
+  const audio = card?.querySelector('audio');
+  if (!audio) return;
+  const speeds = [1, 1.5, 2];
+  const cur = speeds.indexOf(audio.playbackRate);
+  const next = speeds[(cur + 1) % speeds.length];
+  audio.playbackRate = next;
+  speedBtn.textContent = `${next}x`;
+}
