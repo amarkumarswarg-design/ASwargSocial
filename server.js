@@ -25,7 +25,7 @@ const Notification = require('./models/Notification');
 
 const app = express();
 const server = http.createServer(app);
-const io = socketIo(server, { cors: { origin: '*' } });
+const io = socketIo(server, { cors: { origin: '*' }, maxHttpBufferSize: 10 * 1024 * 1024 });
 
 // Track online users (declared before Socket.io handlers)
 const onlineUsers = new Map(); // userId -> socketId
@@ -132,6 +132,36 @@ cloudinary.config({
   api_key: process.env.CLOUDINARY_API_KEY,
   api_secret: process.env.CLOUDINARY_API_SECRET
 });
+
+async function uploadVoiceAudio(dataUrl) {
+  const match = String(dataUrl || '').match(/^data:(audio\/[^;,]+)(?:;[^,]*)?;base64,(.+)$/i);
+  if (!match) return null;
+  const mime = match[1].toLowerCase();
+  const b64 = match[2];
+  const cleanDataUrl = `data:${mime};base64,${b64}`;
+  const buffer = Buffer.from(b64, 'base64');
+
+  try {
+    const upload = await new Promise((resolve, reject) => {
+      const stream = cloudinary.uploader.upload_stream(
+        { folder: 'swarg_social/voice', resource_type: 'auto', timeout: 45000 },
+        (err, result) => (err ? reject(err) : resolve(result))
+      );
+      stream.end(buffer);
+    });
+    if (upload && upload.secure_url) {
+      return { url: upload.secure_url, publicId: upload.public_id || '', type: 'audio' };
+    }
+  } catch (err) {
+    console.error('Voice Cloudinary upload_stream error:', err.message || err);
+  }
+
+  // Guaranteed fallback so short voice notes never vanish into empty bubbles
+  if (cleanDataUrl.length < 700000) {
+    return { url: cleanDataUrl, publicId: '', type: 'audio' };
+  }
+  return null;
+}
 
 mongoose.connect(process.env.MONGO_URI, {
   useNewUrlParser: true,
@@ -452,16 +482,8 @@ io.on('connection', (socket) => {
               console.error('Chat media upload error:', uploadErr);
             }
           } else if (item.url?.startsWith('data:audio')) {
-            try {
-              const upload = await cloudinary.uploader.upload(item.url, {
-                folder: 'swarg_social/voice',
-                resource_type: 'video',
-                timeout: 45000
-              });
-              processedMedia.push({ url: upload.secure_url, publicId: upload.public_id, type: 'audio' });
-            } catch (uploadErr) {
-              console.error('Voice upload error:', uploadErr);
-            }
+            const voiceItem = await uploadVoiceAudio(item.url);
+            if (voiceItem) processedMedia.push(voiceItem);
           } else if (item.url) {
             processedMedia.push(item);
           }
@@ -558,16 +580,8 @@ io.on('connection', (socket) => {
               console.error('Group media upload error:', uploadErr);
             }
           } else if (item.url?.startsWith('data:audio')) {
-            try {
-              const upload = await cloudinary.uploader.upload(item.url, {
-                folder: 'swarg_social/voice',
-                resource_type: 'video',
-                timeout: 45000
-              });
-              processedMedia.push({ url: upload.secure_url, publicId: upload.public_id, type: 'audio' });
-            } catch (uploadErr) {
-              console.error('Voice upload error:', uploadErr);
-            }
+            const voiceItem = await uploadVoiceAudio(item.url);
+            if (voiceItem) processedMedia.push(voiceItem);
           } else if (item.url) {
             processedMedia.push(item);
           }
