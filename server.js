@@ -30,6 +30,17 @@ const io = socketIo(server, { cors: { origin: '*' }, maxHttpBufferSize: 10 * 102
 // Track online users (declared before Socket.io handlers)
 const onlineUsers = new Map(); // userId -> socketId
 const pendingCalls = new Map(); // calleeId -> { from, offer, callType, callerName, callerAvatar, createdAt, iceCandidates }
+const callPushIntervals = new Map(); // calleeId -> intervalId
+
+function stopCallRingingPush(userId) {
+  if (!userId) return;
+  const key = userId.toString();
+  const iv = callPushIntervals.get(key);
+  if (iv) {
+    clearInterval(iv);
+    callPushIntervals.delete(key);
+  }
+}
 
 const DEFAULT_PRIVACY = { calls: 'everyone', dp: 'everyone', stories: 'everyone' };
 const VALID_PRIVACY_LEVELS = new Set(['everyone', 'contacts', 'nobody']);
@@ -156,9 +167,39 @@ async function uploadVoiceAudio(dataUrl) {
     console.error('Voice Cloudinary upload_stream error:', err.message || err);
   }
 
-  // Guaranteed fallback so short voice notes never vanish into empty bubbles
-  if (cleanDataUrl.length < 700000) {
+  // Guaranteed fallback so voice notes never vanish into empty bubbles
+  if (cleanDataUrl.length < 2500000) {
     return { url: cleanDataUrl, publicId: '', type: 'audio' };
+  }
+  return null;
+}
+
+async function uploadChatImage(dataUrl) {
+  const match = String(dataUrl || '').match(/^data:(image\/[^;,]+)(?:;[^,]*)?;base64,(.+)$/i);
+  if (!match) return null;
+  const mime = match[1].toLowerCase();
+  const b64 = match[2];
+  const cleanDataUrl = `data:${mime};base64,${b64}`;
+  const buffer = Buffer.from(b64, 'base64');
+
+  try {
+    const upload = await new Promise((resolve, reject) => {
+      const stream = cloudinary.uploader.upload_stream(
+        { folder: 'swarg_social/messages', resource_type: 'image', timeout: 45000 },
+        (err, result) => (err ? reject(err) : resolve(result))
+      );
+      stream.end(buffer);
+    });
+    if (upload && upload.secure_url) {
+      return { url: upload.secure_url, publicId: upload.public_id || '', type: 'image' };
+    }
+  } catch (err) {
+    console.error('Chat image Cloudinary upload_stream error:', err.message || err);
+  }
+
+  // Guaranteed fallback so chat photos never vanish if Cloudinary fails/times out
+  if (cleanDataUrl.length < 2500000) {
+    return { url: cleanDataUrl, publicId: '', type: 'image' };
   }
   return null;
 }
@@ -187,7 +228,7 @@ if (webpush && VAPID_PUBLIC_KEY && VAPID_PRIVATE_KEY) {
   }
 }
 
-async function sendPushToUser(userId, { title = 'Swarg Social', body = '', icon = '', url = '/', tag = 'swarg-push' } = {}) {
+async function sendPushToUser(userId, { title = 'Swarg Social', body = '', icon = '', url = '/', tag = 'swarg-push', requireInteraction = false, renotify = false, isCall = false, urgency = 'normal', ttl = 86400 } = {}) {
   if (!pushEnabled || !webpush || !userId) {
     return { totalSubs: 0, sent: 0, failed: 0, errors: ['Push not enabled on server'] };
   }
@@ -201,14 +242,14 @@ async function sendPushToUser(userId, { title = 'Swarg Social', body = '', icon 
       return { totalSubs: 0, sent: 0, failed: 0, errors: ['No subscribed device found for this account'] };
     }
 
-    const payload = JSON.stringify({ title, body, icon: icon || '/icons/icon-192.png', url, tag });
+    const payload = JSON.stringify({ title, body, icon: icon || '/icons/icon-192.png', url, tag, requireInteraction, renotify, isCall });
     const deadEndpoints = [];
     let sent = 0;
     let failed = 0;
     const errors = [];
     await Promise.all(subs.map(async (sub) => {
       try {
-        await webpush.sendNotification(sub, payload, { TTL: 86400 });
+        await webpush.sendNotification(sub, payload, { TTL: ttl, urgency });
         sent += 1;
       } catch (err) {
         failed += 1;
@@ -472,15 +513,8 @@ io.on('connection', (socket) => {
       if (media?.length) {
         for (const item of media) {
           if (item.url?.startsWith('data:image')) {
-            try {
-              const upload = await cloudinary.uploader.upload(item.url, {
-                folder: 'swarg_social/messages',
-                timeout: 30000
-              });
-              processedMedia.push({ url: upload.secure_url, publicId: upload.public_id, type: 'image' });
-            } catch (uploadErr) {
-              console.error('Chat media upload error:', uploadErr);
-            }
+            const imgItem = await uploadChatImage(item.url);
+            if (imgItem) processedMedia.push(imgItem);
           } else if (item.url?.startsWith('data:audio')) {
             const voiceItem = await uploadVoiceAudio(item.url);
             if (voiceItem) processedMedia.push(voiceItem);
@@ -671,19 +705,38 @@ io.on('connection', (socket) => {
       callerName: callRecord.callerName,
       callerAvatar: callRecord.callerAvatar
     });
-    sendPushToUser(calleeId, {
+    const callPushPayload = {
       title: callRecord.callerName,
-      body: callRecord.callType === 'video' ? 'Incoming Video Call — Tap to Answer' : 'Incoming Voice Call — Tap to Answer',
+      body: callRecord.callType === 'video' ? '📹 Incoming Video Call — Tap to Answer' : '📞 Incoming Voice Call — Tap to Answer',
       icon: callRecord.callerAvatar || '',
       tag: `swarg-call-${socket.userId}`,
       url: `/?incoming_call=${socket.userId}`,
       requireInteraction: true,
-      renotify: true
-    });
+      renotify: true,
+      isCall: true,
+      urgency: 'high',
+      ttl: 30
+    };
+    stopCallRingingPush(calleeId);
+    sendPushToUser(calleeId, callPushPayload);
+
+    // Multi-pulse high-priority push loop so Android phone rings/vibrates repeatedly (~32s) until answered or ended
+    let pulseCount = 0;
+    const iv = setInterval(() => {
+      pulseCount += 1;
+      const cur = pendingCalls.get(calleeId);
+      if (!cur || cur.createdAt !== createdAt || pulseCount >= 6) {
+        stopCallRingingPush(calleeId);
+        return;
+      }
+      sendPushToUser(calleeId, callPushPayload);
+    }, 4500);
+    callPushIntervals.set(calleeId, iv);
   });
 
   socket.on('call:answer', (data) => {
     if (!data?.to || !data?.answer) return;
+    stopCallRingingPush(socket.userId.toString());
     pendingCalls.delete(socket.userId.toString());
     io.to(data.to.toString()).emit('call:answer', { from: socket.userId, answer: data.answer });
   });
@@ -701,6 +754,8 @@ io.on('connection', (socket) => {
   socket.on('call:end', (data) => {
     if (!data?.to) return;
     const targetId = data.to.toString();
+    stopCallRingingPush(targetId);
+    stopCallRingingPush(socket.userId.toString());
     pendingCalls.delete(targetId);
     pendingCalls.delete(socket.userId.toString());
     io.to(targetId).emit('call:end', { from: socket.userId, reason: data.reason || 'ended' });
@@ -2526,6 +2581,30 @@ app.get('/api/chats', authMiddleware, async (req, res) => {
     }));
   } catch (err) {
     res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/chat/upload', authMiddleware, async (req, res) => {
+  try {
+    const { dataUrl, type } = req.body || {};
+    if (!dataUrl || typeof dataUrl !== 'string') {
+      return res.status(400).json({ error: 'Missing media payload' });
+    }
+    let media = null;
+    if (type === 'audio' || dataUrl.startsWith('data:audio')) {
+      media = await uploadVoiceAudio(dataUrl);
+    } else if (type === 'image' || dataUrl.startsWith('data:image')) {
+      media = await uploadChatImage(dataUrl);
+    } else {
+      return res.status(400).json({ error: 'Unsupported media type' });
+    }
+    if (!media || !media.url) {
+      return res.status(500).json({ error: 'Media upload failed on server' });
+    }
+    res.json({ ok: true, media });
+  } catch (err) {
+    console.error('Chat HTTP upload error:', err.message || err);
+    res.status(500).json({ error: err.message || 'Upload failed' });
   }
 });
 
