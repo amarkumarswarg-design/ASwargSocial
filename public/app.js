@@ -551,7 +551,13 @@ async function startVoiceRecording() {
     const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
     audioChunks = [];
     voiceSeconds = 0;
-    mediaRecorder = new MediaRecorder(stream);
+    const mrOpts = { audioBitsPerSecond: 32000 };
+    if (typeof MediaRecorder.isTypeSupported === 'function') {
+      if (MediaRecorder.isTypeSupported('audio/webm;codecs=opus')) mrOpts.mimeType = 'audio/webm;codecs=opus';
+      else if (MediaRecorder.isTypeSupported('audio/webm')) mrOpts.mimeType = 'audio/webm';
+      else if (MediaRecorder.isTypeSupported('audio/mp4')) mrOpts.mimeType = 'audio/mp4';
+    }
+    try { mediaRecorder = new MediaRecorder(stream, mrOpts); } catch { mediaRecorder = new MediaRecorder(stream); }
     mediaRecorder.ondataavailable = (e) => {
       if (e.data && e.data.size > 0) audioChunks.push(e.data);
     };
@@ -596,9 +602,10 @@ function stopAndSendVoiceRecording() {
     if (blob.size < 500) return;
 
     const reader = new FileReader();
-    reader.onloadend = () => {
+    reader.onloadend = async () => {
       const dataUrl = reader.result;
-      if (!dataUrl || !activeChat || !socket) return;
+      const targetChat = activeChat ? { ...activeChat } : null;
+      if (!dataUrl || !targetChat || !socket) return;
       appendMessageToChat({
         _pending: true,
         sender: currentUser,
@@ -606,10 +613,25 @@ function stopAndSendVoiceRecording() {
         media: [{ url: dataUrl, type: 'audio' }],
         createdAt: new Date().toISOString()
       });
-      if (activeChat.type === 'private') {
-        socket.emit('private message', { to: activeChat.id, content: '', media: [{ url: dataUrl, type: 'audio' }] });
-      } else {
-        socket.emit('group message', { groupId: activeChat.id, content: '', media: [{ url: dataUrl, type: 'audio' }] });
+      try {
+        const uploaded = await apiFetch('/api/chat/upload', {
+          method: 'POST',
+          body: JSON.stringify({ dataUrl, type: 'audio' })
+        });
+        if (!uploaded?.media?.url) throw new Error('Voice upload failed');
+        if (targetChat.type === 'private') {
+          socket.emit('private message', { to: targetChat.id, content: '', media: [uploaded.media] });
+        } else {
+          socket.emit('group message', { groupId: targetChat.id, content: '', media: [uploaded.media] });
+        }
+      } catch (err) {
+        const pend = document.querySelector('.message.own[data-pending="true"]');
+        if (pend) {
+          pend.style.opacity = '0.55';
+          const st = pend.querySelector('.message-status');
+          if (st) { st.textContent = '⚠ Failed'; st.style.color = '#ef4444'; }
+        }
+        showToast('Voice note failed: ' + (err.message || 'Network error'), 'error');
       }
     };
     reader.readAsDataURL(blob);
@@ -3364,9 +3386,10 @@ function sendChatMessage() {
 
 async function sendChatImage(e) {
   const file = e.target.files?.[0];
-  if (!file || !activeChat || !socket) return;
+  const targetChat = activeChat ? { ...activeChat } : null;
+  if (!file || !targetChat || !socket) return;
   try {
-    const dataUrl = await compressImageFile(file, 1080, 0.8);
+    const dataUrl = await compressImageFile(file, 960, 0.72);
     appendMessageToChat({
       _pending: true,
       sender: currentUser,
@@ -3374,13 +3397,24 @@ async function sendChatImage(e) {
       media: [{ url: dataUrl, type: 'image' }],
       createdAt: new Date().toISOString()
     });
-    if (activeChat.type === 'private') {
-      socket.emit('private message', { to: activeChat.id, content: '', media: [{ url: dataUrl, type: 'image' }] });
+    const uploaded = await apiFetch('/api/chat/upload', {
+      method: 'POST',
+      body: JSON.stringify({ dataUrl, type: 'image' })
+    });
+    if (!uploaded?.media?.url) throw new Error('Image upload failed');
+    if (targetChat.type === 'private') {
+      socket.emit('private message', { to: targetChat.id, content: '', media: [uploaded.media] });
     } else {
-      socket.emit('group message', { groupId: activeChat.id, content: '', media: [{ url: dataUrl, type: 'image' }] });
+      socket.emit('group message', { groupId: targetChat.id, content: '', media: [uploaded.media] });
     }
   } catch (err) {
-    showToast(err.message, 'error');
+    const pend = document.querySelector('.message.own[data-pending="true"]');
+    if (pend) {
+      pend.style.opacity = '0.55';
+      const st = pend.querySelector('.message-status');
+      if (st) { st.textContent = '⚠ Failed'; st.style.color = '#ef4444'; }
+    }
+    showToast('Photo send failed: ' + (err.message || 'Network error'), 'error');
   }
   e.target.value = '';
 }
