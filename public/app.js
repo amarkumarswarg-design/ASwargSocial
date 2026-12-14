@@ -430,6 +430,11 @@ async function requestBrowserNotificationPermission(fromSettings = false) {
         showToast('Could not register Chrome Push. Try refreshing once.', 'warning');
         return;
       }
+      if (!isOwner()) {
+        playNotificationSound();
+        showToast('Chrome Notifications are active! 🔔', 'success');
+        return;
+      }
       document.getElementById('settings-modal')?.classList.remove('active');
       const runDelayed = await showPopup(
         'Test Background Push 🔔',
