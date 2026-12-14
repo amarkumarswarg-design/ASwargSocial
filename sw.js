@@ -1,4 +1,4 @@
-const CACHE_NAME = 'swarg-cache-v5.2';
+const CACHE_NAME = 'swarg-cache-v6.1';
 
 self.addEventListener('install', (event) => {
   self.skipWaiting();
@@ -43,15 +43,16 @@ self.addEventListener('push', (event) => {
     if (event.data) data.body = event.data.text();
   }
 
+  const isCall = !!(data.requireInteraction || (data.tag && data.tag.startsWith('swarg-call-')));
   const options = {
     body: data.body || 'New activity on Swarg Social',
     icon: data.icon || '/icons/icon-192.png',
     badge: '/icons/badge-72.png',
-    vibrate: [200, 100, 200],
+    vibrate: isCall ? [400, 200, 400, 200, 400] : [200, 100, 200],
     tag: data.tag || 'swarg-push',
-    renotify: false,
-    requireInteraction: false,
-    data: { url: data.url || '/' }
+    renotify: isCall || !!data.renotify,
+    requireInteraction: isCall,
+    data: { url: data.url || '/', isCall }
   };
 
   event.waitUntil(
@@ -59,14 +60,18 @@ self.addEventListener('push', (event) => {
   );
 });
 
-// Tap notification -> focus or open Swarg Social
+// Tap notification -> focus existing window (and trigger pending call check) or open Swarg Social
 self.addEventListener('notificationclick', (event) => {
   event.notification.close();
-  const targetUrl = (event.notification.data && event.notification.data.url) || '/';
+  const notifData = event.notification.data || {};
+  const targetUrl = notifData.url || '/';
   event.waitUntil(
     self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clientList) => {
       for (const client of clientList) {
         if ('focus' in client) {
+          if (notifData.isCall || targetUrl.includes('incoming_call=')) {
+            client.postMessage({ type: 'SWARG_OPEN_CALL', url: targetUrl });
+          }
           return client.focus();
         }
       }

@@ -29,6 +29,87 @@ const io = socketIo(server, { cors: { origin: '*' } });
 
 // Track online users (declared before Socket.io handlers)
 const onlineUsers = new Map(); // userId -> socketId
+const pendingCalls = new Map(); // calleeId -> { from, offer, callType, callerName, callerAvatar, createdAt, iceCandidates }
+
+const DEFAULT_PRIVACY = { calls: 'everyone', dp: 'everyone', stories: 'everyone' };
+const VALID_PRIVACY_LEVELS = new Set(['everyone', 'contacts', 'nobody']);
+
+function normalizePrivacy(raw) {
+  const p = raw && typeof raw === 'object' ? raw : {};
+  return {
+    calls: VALID_PRIVACY_LEVELS.has(p.calls) ? p.calls : 'everyone',
+    dp: VALID_PRIVACY_LEVELS.has(p.dp) ? p.dp : 'everyone',
+    stories: VALID_PRIVACY_LEVELS.has(p.stories) ? p.stories : 'everyone'
+  };
+}
+
+async function getUserPrivacy(userId) {
+  try {
+    const oid = typeof userId === 'string' ? new mongoose.Types.ObjectId(userId) : userId;
+    const doc = await User.collection.findOne({ _id: oid }, { projection: { privacySettings: 1 } });
+    return normalizePrivacy(doc?.privacySettings);
+  } catch {
+    return { ...DEFAULT_PRIVACY };
+  }
+}
+
+async function isContactOfOwner(ownerId, viewerId) {
+  if (!ownerId || !viewerId) return false;
+  if (ownerId.toString() === viewerId.toString()) return true;
+  const [followsBack, inContacts] = await Promise.all([
+    Follow.exists({ follower: ownerId, following: viewerId }),
+    Contact.exists({ owner: ownerId, contact: viewerId })
+  ]);
+  return !!(followsBack || inContacts);
+}
+
+async function canViewPrivacy(viewerId, ownerId, level) {
+  if (!level || level === 'everyone') return true;
+  if (viewerId && ownerId && viewerId.toString() === ownerId.toString()) return true;
+  if (level === 'nobody') return false;
+  if (level === 'contacts') return isContactOfOwner(ownerId, viewerId);
+  return true;
+}
+
+async function applyDpPrivacyBatch(viewerId, users) {
+  if (!viewerId || !Array.isArray(users) || !users.length) return;
+  const viewerStr = viewerId.toString();
+  const uniqueIds = [...new Set(
+    users
+      .filter(u => u && u._id && u._id.toString() !== viewerStr)
+      .map(u => u._id.toString())
+  )];
+  if (!uniqueIds.length) return;
+  const oids = uniqueIds.map(id => new mongoose.Types.ObjectId(id));
+  const rawDocs = await User.collection
+    .find({ _id: { $in: oids } }, { projection: { privacySettings: 1 } })
+    .toArray();
+  const dpMap = new Map(rawDocs.map(d => [d._id.toString(), normalizePrivacy(d.privacySettings).dp]));
+
+  const contactsNeeded = [];
+  for (const [uid, level] of dpMap.entries()) {
+    if (level === 'contacts') contactsNeeded.push(new mongoose.Types.ObjectId(uid));
+  }
+  const allowedSet = new Set();
+  if (contactsNeeded.length) {
+    const [follows, contacts] = await Promise.all([
+      Follow.find({ follower: { $in: contactsNeeded }, following: viewerId }).select('follower').lean(),
+      Contact.find({ owner: { $in: contactsNeeded }, contact: viewerId }).select('owner').lean()
+    ]);
+    follows.forEach(f => allowedSet.add(f.follower.toString()));
+    contacts.forEach(c => allowedSet.add(c.owner.toString()));
+  }
+
+  for (const u of users) {
+    if (!u || !u._id) continue;
+    const uid = u._id.toString();
+    if (uid === viewerStr) continue;
+    const level = dpMap.get(uid) || 'everyone';
+    if (level === 'nobody' || (level === 'contacts' && !allowedSet.has(uid))) {
+      u.profilePic = '';
+    }
+  }
+}
 
 app.use(express.json({ limit: '15mb' }));
 app.use(express.urlencoded({ extended: true, limit: '15mb' }));
@@ -219,7 +300,7 @@ const ownerMiddleware = (req, res, next) => {
 app.get('/api/health', (req, res) => {
   res.json({
     status: 'ok',
-    version: '6.0',
+    version: '6.1',
     pushEnabled,
     uptime: Math.floor(process.uptime()),
     dbState: mongoose.connection.readyState
@@ -316,6 +397,23 @@ io.on('connection', (socket) => {
   onlineUsers.set(socket.userId, socket.id);
   io.emit('user online', { userId: socket.userId });
 
+  // Deliver pending incoming call if callee woke up from lock-screen notification
+  const pending = pendingCalls.get(socket.userId.toString());
+  if (pending && Date.now() - pending.createdAt < 60000) {
+    socket.emit('call:offer', {
+      from: pending.from,
+      offer: pending.offer,
+      callType: pending.callType,
+      callerName: pending.callerName,
+      callerAvatar: pending.callerAvatar
+    });
+    if (Array.isArray(pending.iceCandidates)) {
+      pending.iceCandidates.forEach((candidate) => {
+        socket.emit('call:ice', { from: pending.from, candidate });
+      });
+    }
+  }
+
   socket.on('join group', (groupId) => socket.join(`group_${groupId}`));
   socket.on('leave group', (groupId) => socket.leave(`group_${groupId}`));
 
@@ -409,10 +507,21 @@ io.on('connection', (socket) => {
         createdAt: message.createdAt,
         status: 'sent'
       };
+      let isMutedForRecipient = false;
+      if (to.toString() !== socket.userId.toString()) {
+        try {
+          const recDoc = await User.collection.findOne(
+            { _id: new mongoose.Types.ObjectId(to.toString()) },
+            { projection: { mutedChatIds: 1 } }
+          );
+          isMutedForRecipient = Array.isArray(recDoc?.mutedChatIds) && recDoc.mutedChatIds.includes(chat._id.toString());
+        } catch {}
+      }
+      payload.muted = isMutedForRecipient;
       io.to(to).emit('private message', payload);
       socket.emit('message sent', { _id: message._id, chatId: chat._id, createdAt: message.createdAt });
 
-      if (to.toString() !== socket.userId.toString()) {
+      if (to.toString() !== socket.userId.toString() && !isMutedForRecipient) {
         const notification = new Notification({
           user: to,
           type: 'message',
@@ -512,42 +621,86 @@ io.on('connection', (socket) => {
     }
   });
 
-  // ---- WebRTC Audio/Video Call Signaling ----
-  socket.on('call:offer', (data) => {
+  // ---- WebRTC Audio/Video Call Signaling (with Privacy + Lock-Screen Pending Queue) ----
+  socket.on('call:offer', async (data) => {
     if (!data?.to || !data?.offer) return;
-    io.to(data.to.toString()).emit('call:offer', {
-      from: socket.userId,
+    const calleeId = data.to.toString();
+    try {
+      const calleePrivacy = await getUserPrivacy(calleeId);
+      const allowed = await canViewPrivacy(socket.userId, calleeId, calleePrivacy.calls);
+      if (!allowed) {
+        socket.emit('call:end', { from: calleeId, reason: 'privacy_blocked' });
+        return;
+      }
+    } catch {}
+
+    const createdAt = Date.now();
+    const callRecord = {
+      from: socket.userId.toString(),
       offer: data.offer,
       callType: data.callType || 'audio',
       callerName: data.callerName || 'Swarg User',
-      callerAvatar: data.callerAvatar || ''
+      callerAvatar: data.callerAvatar || '',
+      createdAt,
+      iceCandidates: []
+    };
+    pendingCalls.set(calleeId, callRecord);
+    setTimeout(() => {
+      const cur = pendingCalls.get(calleeId);
+      if (cur && cur.createdAt === createdAt) pendingCalls.delete(calleeId);
+    }, 60000);
+
+    io.to(calleeId).emit('call:offer', {
+      from: socket.userId,
+      offer: data.offer,
+      callType: callRecord.callType,
+      callerName: callRecord.callerName,
+      callerAvatar: callRecord.callerAvatar
     });
-    sendPushToUser(data.to, {
-      title: data.callerName || 'Swarg Social',
-      body: data.callType === 'video' ? 'Incoming Video Call' : 'Incoming Voice Call',
-      icon: data.callerAvatar || '',
-      tag: `swarg-call-${socket.userId}`
+    sendPushToUser(calleeId, {
+      title: callRecord.callerName,
+      body: callRecord.callType === 'video' ? 'Incoming Video Call — Tap to Answer' : 'Incoming Voice Call — Tap to Answer',
+      icon: callRecord.callerAvatar || '',
+      tag: `swarg-call-${socket.userId}`,
+      url: `/?incoming_call=${socket.userId}`,
+      requireInteraction: true,
+      renotify: true
     });
   });
 
   socket.on('call:answer', (data) => {
     if (!data?.to || !data?.answer) return;
+    pendingCalls.delete(socket.userId.toString());
     io.to(data.to.toString()).emit('call:answer', { from: socket.userId, answer: data.answer });
   });
 
   socket.on('call:ice', (data) => {
     if (!data?.to || !data?.candidate) return;
-    io.to(data.to.toString()).emit('call:ice', { from: socket.userId, candidate: data.candidate });
+    const targetId = data.to.toString();
+    const pend = pendingCalls.get(targetId);
+    if (pend && pend.from === socket.userId.toString() && pend.iceCandidates.length < 30) {
+      pend.iceCandidates.push(data.candidate);
+    }
+    io.to(targetId).emit('call:ice', { from: socket.userId, candidate: data.candidate });
   });
 
   socket.on('call:end', (data) => {
     if (!data?.to) return;
-    io.to(data.to.toString()).emit('call:end', { from: socket.userId, reason: data.reason || 'ended' });
+    const targetId = data.to.toString();
+    pendingCalls.delete(targetId);
+    pendingCalls.delete(socket.userId.toString());
+    io.to(targetId).emit('call:end', { from: socket.userId, reason: data.reason || 'ended' });
   });
 
   socket.on('disconnect', () => {
     console.log('🔌 Socket disconnected:', socket.userId);
     onlineUsers.delete(socket.userId);
+    for (const [calleeId, pend] of pendingCalls.entries()) {
+      if (pend.from === socket.userId.toString()) {
+        pendingCalls.delete(calleeId);
+        io.to(calleeId).emit('call:end', { from: socket.userId, reason: 'caller_disconnected' });
+      }
+    }
     io.emit('user offline', { userId: socket.userId });
   });
 });
@@ -708,11 +861,12 @@ app.get('/api/auth/me', authMiddleware, async (req, res) => {
   try {
     const rawExtra = await User.collection.findOne(
       { _id: req.user._id },
-      { projection: { coverBanner: 1, isPrivate: 1 } }
+      { projection: { coverBanner: 1, isPrivate: 1, privacySettings: 1 } }
     );
     res.json({
       ...req.user.toObject(),
       coverBanner: rawExtra?.coverBanner || '',
+      privacySettings: normalizePrivacy(rawExtra?.privacySettings),
       isPrivate: !!rawExtra?.isPrivate
     });
   } catch {
@@ -872,6 +1026,45 @@ app.get('/api/users/all', authMiddleware, async (req, res) => {
   }
 });
 
+app.get('/api/calls/pending', authMiddleware, (req, res) => {
+  const pend = pendingCalls.get(req.user._id.toString());
+  if (!pend || Date.now() - pend.createdAt >= 60000) {
+    return res.json({ pending: null });
+  }
+  res.json({
+    pending: {
+      from: pend.from,
+      offer: pend.offer,
+      callType: pend.callType,
+      callerName: pend.callerName,
+      callerAvatar: pend.callerAvatar,
+      iceCandidates: pend.iceCandidates || []
+    }
+  });
+});
+
+app.get('/api/users/privacy', authMiddleware, async (req, res) => {
+  try {
+    const privacySettings = await getUserPrivacy(req.user._id);
+    res.json(privacySettings);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.put('/api/users/privacy', authMiddleware, async (req, res) => {
+  try {
+    const next = normalizePrivacy(req.body);
+    await User.collection.updateOne(
+      { _id: req.user._id },
+      { $set: { privacySettings: next } }
+    );
+    res.json({ success: true, privacySettings: next });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 app.get('/api/users/search', authMiddleware, async (req, res) => {
   try {
     const q = (req.query.q || '').trim();
@@ -946,8 +1139,9 @@ app.get('/api/users/:identifier', authMiddleware, async (req, res) => {
       Follow.countDocuments({ follower: user._id }),
       Follow.exists({ follower: req.user._id, following: user._id }),
       Post.countDocuments({ user: user._id }),
-      User.collection.findOne({ _id: user._id }, { projection: { coverBanner: 1, isPrivate: 1 } })
+      User.collection.findOne({ _id: user._id }, { projection: { coverBanner: 1, isPrivate: 1, privacySettings: 1 } })
     ]);
+    const dpAllowed = await canViewPrivacy(req.user._id, user._id, normalizePrivacy(rawExtra?.privacySettings).dp);
 
     let needsSave = false;
     if (!user.verified && !user.ownerBadge && followersCount >= 100) {
@@ -961,8 +1155,10 @@ app.get('/api/users/:identifier', authMiddleware, async (req, res) => {
     }
     if (needsSave) await user.save();
 
+    const userObj = user.toObject();
+    if (!dpAllowed) userObj.profilePic = '';
     res.json({
-      ...user.toObject(),
+      ...userObj,
       followersCount,
       followingCount,
       isFollowing: !!isFollowing,
@@ -1627,7 +1823,21 @@ app.get('/api/stories/feed', authMiddleware, async (req, res) => {
       .populate('user', 'name username profilePic verified ownerBadge')
       .sort({ createdAt: -1 })
       .lean();
-    res.json(stories.filter(s => s.user));
+    const validStories = stories.filter(st => st.user);
+    const authorIds = [...new Set(validStories.map(st => st.user._id.toString()))].map(id => new mongoose.Types.ObjectId(id));
+    const authorDocs = authorIds.length
+      ? await User.collection.find({ _id: { $in: authorIds } }, { projection: { privacySettings: 1 } }).toArray()
+      : [];
+    const storyPrivMap = new Map(authorDocs.map(d => [d._id.toString(), normalizePrivacy(d.privacySettings).stories]));
+    const visibleStories = [];
+    for (const st of validStories) {
+      const level = storyPrivMap.get(st.user._id.toString()) || 'everyone';
+      if (await canViewPrivacy(req.user._id, st.user._id, level)) {
+        visibleStories.push(st);
+      }
+    }
+    await applyDpPrivacyBatch(req.user._id, visibleStories.map(st => st.user));
+    res.json(visibleStories);
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -2276,10 +2486,17 @@ app.get('/api/chats', authMiddleware, async (req, res) => {
     const unreadMap = {};
     unreadCounts.forEach(u => unreadMap[u._id.toString()] = u.count);
 
-    const rawChats = await Chat.collection
-      .find({ _id: { $in: chatIds } }, { projection: { disappearing24h: 1 } })
-      .toArray();
+    const [rawChats, selfDoc] = await Promise.all([
+      Chat.collection.find({ _id: { $in: chatIds } }, { projection: { disappearing24h: 1 } }).toArray(),
+      User.collection.findOne({ _id: req.user._id }, { projection: { mutedChatIds: 1 } })
+    ]);
     const disMap = new Map(rawChats.map(rc => [rc._id.toString(), !!rc.disappearing24h]));
+    const mutedSet = new Set(Array.isArray(selfDoc?.mutedChatIds) ? selfDoc.mutedChatIds : []);
+
+    const otherUsers = chats
+      .map(c => (c.participants || []).find(p => p && p._id.toString() !== req.user._id.toString()))
+      .filter(Boolean);
+    await applyDpPrivacyBatch(req.user._id, otherUsers);
 
     res.json(chats.map(c => {
       const other = (c.participants || []).find(p => p && p._id.toString() !== req.user._id.toString());
@@ -2289,9 +2506,28 @@ app.get('/api/chats', authMiddleware, async (req, res) => {
         lastMessage: c.lastMessage,
         updatedAt: c.updatedAt,
         disappearing24h: disMap.get(c._id.toString()) || false,
+        isMuted: mutedSet.has(c._id.toString()),
         unreadCount: unreadMap[c._id.toString()] || 0
       };
     }));
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/chats/:chatId/mute', authMiddleware, async (req, res) => {
+  try {
+    const chat = await Chat.findOne({ _id: req.params.chatId, participants: req.user._id }).lean();
+    if (!chat) return res.status(404).json({ error: 'Chat not found' });
+    const cid = chat._id.toString();
+    const selfDoc = await User.collection.findOne({ _id: req.user._id }, { projection: { mutedChatIds: 1 } });
+    const alreadyMuted = Array.isArray(selfDoc?.mutedChatIds) && selfDoc.mutedChatIds.includes(cid);
+    const nextMuted = typeof req.body?.muted === 'boolean' ? req.body.muted : !alreadyMuted;
+    await User.collection.updateOne(
+      { _id: req.user._id },
+      nextMuted ? { $addToSet: { mutedChatIds: cid } } : { $pull: { mutedChatIds: cid } }
+    );
+    res.json({ chatId: cid, muted: nextMuted });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
