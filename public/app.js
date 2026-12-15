@@ -727,6 +727,8 @@ function startCallDurationTimer() {
   stopRingtone();
   callSeconds = 0;
   clearInterval(callTimerInterval);
+  callTimerInterval = null;
+  if (outgoingCallTimeout) { clearTimeout(outgoingCallTimeout); outgoingCallTimeout = null; }
   callTimerInterval = setInterval(() => {
     callSeconds += 1;
     const m = String(Math.floor(callSeconds / 60)).padStart(2, '0');
@@ -803,6 +805,20 @@ async function startOutgoingCall(callType = 'audio') {
       callerName: currentUser.name,
       callerAvatar: currentUser.profilePic || ''
     });
+    if (outgoingCallTimeout) clearTimeout(outgoingCallTimeout);
+    outgoingCallTimeout = setTimeout(() => {
+      if (!callTimerInterval && activeCallPeerId && socket) {
+        const peerToEnd = activeCallPeerId;
+        socket.emit('call:end', { to: peerToEnd, reason: 'no_answer' });
+        const stEl = document.getElementById('call-status-text');
+        if (stEl) { stEl.textContent = 'No answer'; stEl.style.color = '#f87171'; }
+        setTimeout(() => {
+          cleanupCallState();
+          if (stEl) stEl.style.color = '';
+          showToast('No answer', 'info');
+        }, 1200);
+      }
+    }, 35500);
   } catch (err) {
     cleanupCallState();
     showToast('Camera/Mic permission required for calls.', 'error');
@@ -894,9 +910,17 @@ async function switchCallCamera() {
   }
 }
 
+let outgoingCallTimeout = null;
+
 function endActiveCall() {
   if (activeCallPeerId && socket) {
-    socket.emit('call:end', { to: activeCallPeerId, reason: 'ended' });
+    let reason = 'ended';
+    if (pendingIncomingOffer) {
+      reason = 'declined';
+    } else if (!callTimerInterval) {
+      reason = 'cancelled';
+    }
+    socket.emit('call:end', { to: activeCallPeerId, reason });
   }
   cleanupCallState();
 }
@@ -1087,6 +1111,7 @@ function connectSocket() {
       for (const c of queued) {
         try { await peerConn.addIceCandidate(new RTCIceCandidate(c)); } catch {}
       }
+      if (outgoingCallTimeout) { clearTimeout(outgoingCallTimeout); outgoingCallTimeout = null; }
       startCallDurationTimer();
     } catch {}
   });
@@ -1103,13 +1128,38 @@ function connectSocket() {
   });
 
   socket.on('call:end', (data) => {
-    cleanupCallState();
-    if (data?.reason === 'privacy_blocked') {
+    const r = data?.reason || 'ended';
+    const stEl = document.getElementById('call-status-text');
+    if (r === 'declined') {
+      if (stEl) { stEl.textContent = 'Call declined'; stEl.style.color = '#f87171'; }
+      setTimeout(() => {
+        cleanupCallState();
+        if (stEl) stEl.style.color = '';
+      }, 1200);
+      showToast('Call declined', 'warning');
+    } else if (r === 'no_answer') {
+      if (stEl) { stEl.textContent = 'No answer'; stEl.style.color = '#f87171'; }
+      setTimeout(() => {
+        cleanupCallState();
+        if (stEl) stEl.style.color = '';
+      }, 1200);
+      showToast('No answer', 'info');
+    } else if (r === 'missed') {
+      cleanupCallState();
+      showToast('Missed call', 'info');
+    } else if (r === 'privacy_blocked') {
+      cleanupCallState();
       showToast('This user only allows calls from selected contacts.', 'warning');
-    } else if (data?.reason === 'busy') {
+    } else if (r === 'busy') {
+      cleanupCallState();
       showToast('User is busy on another call.', 'info');
     } else {
+      cleanupCallState();
       showToast('Call ended', 'info');
+    }
+    if (typeof refreshCallsBadge === 'function') refreshCallsBadge();
+    if (document.getElementById('calls-tab-btn')?.classList.contains('active') && typeof loadCallsList === 'function') {
+      loadCallsList();
     }
   });
 }
@@ -2915,6 +2965,7 @@ function loadChatsView(activeTab = 'chats', silent = false) {
       </div>
       <div class="chats-tabs">
         <button type="button" class="chat-tab ${activeTab === 'chats' ? 'active' : ''}" onclick="switchChatTab('chats', this)">Chats</button>
+        <button type="button" id="calls-tab-btn" class="chat-tab ${activeTab === 'calls' ? 'active' : ''}" onclick="switchChatTab('calls', this)">Calls <span id="calls-tab-badge" class="calls-tab-badge hidden"></span></button>
         <button type="button" class="chat-tab ${activeTab === 'groups' ? 'active' : ''}" onclick="switchChatTab('groups', this)">Groups</button>
         <button type="button" class="chat-tab ${activeTab === 'contacts' ? 'active' : ''}" onclick="switchChatTab('contacts', this)">Contacts</button>
       </div>
@@ -2922,14 +2973,17 @@ function loadChatsView(activeTab = 'chats', silent = false) {
     </div>
   `;
   if (activeTab === 'chats') loadChatsList();
+  else if (activeTab === 'calls') loadCallsList();
   else if (activeTab === 'groups') loadGroupsList();
   else loadContactsList();
+  refreshCallsBadge();
 }
 
 function switchChatTab(tab, btn) {
   document.querySelectorAll('.chat-tab').forEach(b => b.classList.remove('active'));
   btn?.classList.add('active');
   if (tab === 'chats') loadChatsList();
+  else if (tab === 'calls') loadCallsList();
   else if (tab === 'groups') loadGroupsList();
   else loadContactsList();
 }
@@ -4515,3 +4569,153 @@ window.swargHandleBack = function() {
   // 5. Already on Home Feed -> tell Android to require Double-Back to exit!
   return 'home';
 };
+
+
+// ========== WHATSAPP-STYLE CALLS HISTORY (v7.7.0) ==========
+function formatCallTimestamp(iso) {
+  if (!iso) return '';
+  const d = new Date(iso);
+  const now = new Date();
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  const timeStr = `${hh}:${mm}`;
+  const sameDay = d.toDateString() === now.toDateString();
+  if (sameDay) return `Today, ${timeStr}`;
+  const yest = new Date(now);
+  yest.setDate(now.getDate() - 1);
+  if (d.toDateString() === yest.toDateString()) return `Yesterday, ${timeStr}`;
+  const months = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+  return `${d.getDate()} ${months[d.getMonth()]}, ${timeStr}`;
+}
+
+function formatCallDurationShort(sec) {
+  const s = Number(sec) || 0;
+  if (s <= 0) return '';
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  const rem = s % 60;
+  return rem > 0 ? `${m}m ${rem}s` : `${m}m`;
+}
+
+async function refreshCallsBadge() {
+  try {
+    const data = await apiFetch('/api/calls/history');
+    const count = data?.unseenMissedCount || 0;
+    const el = document.getElementById('calls-tab-badge');
+    if (el) {
+      if (count > 0) {
+        el.textContent = count > 99 ? '99+' : String(count);
+        el.classList.remove('hidden');
+      } else {
+        el.classList.add('hidden');
+      }
+    }
+  } catch {}
+}
+
+async function startDirectCallFromLog(peer, callType = 'audio') {
+  if (!peer || !peer._id) return;
+  activeChat = { type: 'private', id: String(peer._id), user: peer };
+  await startOutgoingCall(callType === 'video' ? 'video' : 'audio');
+}
+
+async function clearAllCallLogs() {
+  const ok = await showConfirm('Clear Call History', 'Delete all call logs from your Calls tab?');
+  if (!ok) return;
+  try {
+    await apiFetch('/api/calls/history', { method: 'DELETE' });
+    showToast('Call history cleared', 'success');
+    loadCallsList();
+  } catch (err) {
+    showToast(err.message || 'Failed to clear', 'error');
+  }
+}
+
+async function loadCallsList() {
+  const container = document.getElementById('chats-list-container');
+  if (!container) return;
+  container.innerHTML = renderSkeletons(2);
+  try {
+    const data = await apiFetch('/api/calls/history');
+    const calls = data?.calls || [];
+    if (data?.unseenMissedCount > 0) {
+      apiFetch('/api/calls/history/mark-seen', { method: 'POST' }).catch(() => {});
+      const el = document.getElementById('calls-tab-badge');
+      if (el) el.classList.add('hidden');
+    }
+
+    if (!calls.length) {
+      container.innerHTML = '<div class="empty-state"><i class="fas fa-phone-alt" style="font-size:1.8rem;opacity:0.4;margin-bottom:10px;display:block;"></i>No recent calls yet. Start a voice or video call from any chat!</div>';
+      return;
+    }
+
+    const headerHtml = `
+      <div class="calls-section-bar">
+        <span class="calls-section-title">Recent</span>
+        <button type="button" class="calls-clear-btn" onclick="clearAllCallLogs()">Clear</button>
+      </div>
+    `;
+
+    const rowsHtml = calls.map(c => {
+      const peer = c.peer || {};
+      const isIncoming = c.direction === 'incoming';
+      const isMissed = isIncoming && (c.status === 'missed' || c.status === 'no_answer');
+      const isFailedOut = !isIncoming && (c.status === 'no_answer' || c.status === 'declined' || c.status === 'busy');
+      const isRedArrow = isMissed || isFailedOut || c.status === 'declined';
+
+      const arrowChar = isIncoming ? '↙' : '↗';
+      const arrowClass = isRedArrow ? 'call-arrow-red' : 'call-arrow-green';
+
+      let statusLabel = '';
+      if (c.status === 'answered') {
+        const dur = formatCallDurationShort(c.durationSec);
+        statusLabel = dur ? ` · ${dur}` : '';
+      } else if (isMissed) {
+        statusLabel = 'Missed · ';
+      } else if (c.status === 'no_answer') {
+        statusLabel = 'No answer · ';
+      } else if (c.status === 'declined') {
+        statusLabel = 'Declined · ';
+      } else if (c.status === 'cancelled') {
+        statusLabel = 'Cancelled · ';
+      } else if (c.status === 'busy') {
+        statusLabel = 'Busy · ';
+      }
+
+      const ts = formatCallTimestamp(c.startedAt);
+      const subText = (c.status === 'answered')
+        ? `${ts}${statusLabel}`
+        : `${statusLabel}${ts}`;
+
+      const iconClass = c.callType === 'video' ? 'fa-video' : 'fa-phone-alt';
+      const peerJson = escapeHtml(JSON.stringify({
+        _id: peer._id,
+        name: peer.name,
+        username: peer.username,
+        profilePic: peer.profilePic || ''
+      }));
+
+      return `
+        <div class="call-log-item">
+          <div class="call-log-left" onclick="viewProfile('${peer.username || peer._id}')">
+            ${getAvatarHtml(peer, 46)}
+            <div class="call-log-info">
+              <div class="call-log-name ${isMissed ? 'call-name-missed' : ''}">${escapeHtml(peer.name || 'Swarg User')} ${renderBadges(peer)}</div>
+              <div class="call-log-meta">
+                <span class="call-log-arrow ${arrowClass}">${arrowChar}</span>
+                <span>${escapeHtml(subText)}</span>
+              </div>
+            </div>
+          </div>
+          <button type="button" class="call-log-back-btn" title="Call back" onclick='startDirectCallFromLog(${peerJson}, "${c.callType || 'audio'}")'>
+            <i class="fas ${iconClass}"></i>
+          </button>
+        </div>
+      `;
+    }).join('');
+
+    container.innerHTML = headerHtml + rowsHtml;
+  } catch (err) {
+    container.innerHTML = `<div class="empty-state">${escapeHtml(err.message || 'Failed to load calls')}</div>`;
+  }
+}

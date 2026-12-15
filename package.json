@@ -1,6 +1,6 @@
 {
   "name": "swarg-social-backend",
-  "version": "7.6.1",
+  "version": "7.7.0",
   "description": "Backend for Swarg Social \u2013 premium social platform",
   "main": "server.js",
   "scripts": {

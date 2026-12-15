@@ -23,6 +23,7 @@ const Story = require('./models/Story');
 const Contact = require('./models/Contact');
 const Invite = require('./models/Invite');
 const Notification = require('./models/Notification');
+const CallLog = require('./models/CallLog');
 
 const app = express();
 const server = http.createServer(app);
@@ -31,7 +32,9 @@ const io = socketIo(server, { cors: { origin: '*' }, maxHttpBufferSize: 10 * 102
 // Track online users (declared before Socket.io handlers)
 const onlineUsers = new Map(); // userId -> socketId
 const pendingCalls = new Map(); // calleeId -> { from, offer, callType, callerName, callerAvatar, createdAt, iceCandidates }
-const callPushIntervals = new Map(); // calleeId -> intervalId
+const callPushIntervals = new Map();
+const callTimeoutTimers = new Map();
+const activeCallRecords = new Map(); // key: sorted pair -> { logId, callerId, calleeId, callType, answeredAt, callerName } // calleeId -> intervalId
 
 function stopCallRingingPush(userId) {
   if (!userId) return;
@@ -847,12 +850,57 @@ io.on('connection', (socket) => {
   });
 
   // ---- WebRTC Audio/Video Call Signaling (with Privacy + Lock-Screen Pending Queue) ----
+  function callPairKey(a, b) {
+    return [String(a), String(b)].sort().join(':');
+  }
+  function clearCallTimeout(calleeId) {
+    const t = callTimeoutTimers.get(String(calleeId));
+    if (t) { clearTimeout(t); callTimeoutTimers.delete(String(calleeId)); }
+  }
+  async function finalizeCallLog(userA, userB, finalStatus, notifyMissedCallerName = null, missedCalleeId = null, callType = 'audio') {
+    const key = callPairKey(userA, userB);
+    const rec = activeCallRecords.get(key);
+    activeCallRecords.delete(key);
+    if (!rec || !rec.logId) return;
+    try {
+      const now = new Date();
+      let status = finalStatus;
+      let durationSec = 0;
+      let seenByCallee = true;
+      if (rec.answeredAt) {
+        status = 'answered';
+        durationSec = Math.max(1, Math.round((now.getTime() - rec.answeredAt) / 1000));
+        seenByCallee = true;
+      } else if (finalStatus === 'missed' || finalStatus === 'no_answer') {
+        seenByCallee = false;
+      }
+      await CallLog.findByIdAndUpdate(rec.logId, {
+        $set: { status, endedAt: now, durationSec, seenByCallee }
+      });
+      if (!rec.answeredAt && (finalStatus === 'missed' || finalStatus === 'no_answer') && missedCalleeId) {
+        const label = (callType === 'video') ? 'video call' : 'voice call';
+        sendPushToUser(String(missedCalleeId), {
+          title: `Missed ${label}`,
+          body: `${notifyMissedCallerName || rec.callerName || 'Someone'} tried calling you`,
+          tag: `swarg-missed-${rec.logId}`,
+          url: '/?open=calls'
+        });
+      }
+    } catch (e) {
+      console.warn('CallLog finalize note:', e.message);
+    }
+  }
+
   socket.on('call:offer', async (data) => {
     if (!data?.to || !data?.offer) return;
+    const callerId = socket.userId.toString();
     const calleeId = data.to.toString();
+    const callType = data.callType === 'video' ? 'video' : 'audio';
+    const callerName = data.callerName || 'Swarg User';
+
     try {
       const calleePrivacy = await getUserPrivacy(calleeId);
-      const allowed = await canViewPrivacy(socket.userId, calleeId, calleePrivacy.calls);
+      const allowed = await canViewPrivacy(callerId, calleeId, calleePrivacy.calls);
       if (!allowed) {
         socket.emit('call:end', { from: calleeId, reason: 'privacy_blocked' });
         return;
@@ -860,55 +908,82 @@ io.on('connection', (socket) => {
     } catch {}
 
     const createdAt = Date.now();
+    let logId = null;
+    try {
+      const logDoc = await CallLog.create({
+        caller: callerId,
+        callee: calleeId,
+        callType,
+        status: 'ringing',
+        startedAt: new Date(createdAt),
+        seenByCallee: false
+      });
+      logId = logDoc._id.toString();
+    } catch {}
+
+    const key = callPairKey(callerId, calleeId);
+    activeCallRecords.set(key, { logId, callerId, calleeId, callType, answeredAt: null, callerName });
+
     const callRecord = {
-      from: socket.userId.toString(),
+      from: callerId,
       offer: data.offer,
-      callType: data.callType || 'audio',
-      callerName: data.callerName || 'Swarg User',
+      callType,
+      callerName,
       callerAvatar: data.callerAvatar || '',
       createdAt,
+      logId,
       iceCandidates: []
     };
     pendingCalls.set(calleeId, callRecord);
-    setTimeout(() => {
+    clearCallTimeout(calleeId);
+
+    // 35-second WhatsApp-style auto timeout -> No Answer / Missed Call
+    const timeoutId = setTimeout(async () => {
       const cur = pendingCalls.get(calleeId);
-      if (cur && cur.createdAt === createdAt) pendingCalls.delete(calleeId);
-    }, 60000);
+      if (!cur || cur.createdAt !== createdAt) return;
+      pendingCalls.delete(calleeId);
+      stopCallRingingPush(calleeId);
+      callTimeoutTimers.delete(calleeId);
+      sendFcmToUser(calleeId, { type: 'call_ended' }).catch(() => {});
+      await finalizeCallLog(callerId, calleeId, 'no_answer', callerName, calleeId, callType);
+      io.to(callerId).emit('call:end', { from: calleeId, reason: 'no_answer' });
+      io.to(calleeId).emit('call:end', { from: callerId, reason: 'missed' });
+    }, 35000);
+    callTimeoutTimers.set(calleeId, timeoutId);
 
     io.to(calleeId).emit('call:offer', {
-      from: socket.userId,
+      from: callerId,
       offer: data.offer,
-      callType: callRecord.callType,
-      callerName: callRecord.callerName,
+      callType,
+      callerName,
       callerAvatar: callRecord.callerAvatar
     });
     const callPushPayload = {
-      title: callRecord.callerName,
-      body: callRecord.callType === 'video' ? '📹 Incoming Video Call — Tap to Answer' : '📞 Incoming Voice Call — Tap to Answer',
+      title: callerName,
+      body: callType === 'video' ? '📹 Incoming Video Call — Tap to Answer' : '📞 Incoming Voice Call — Tap to Answer',
       icon: callRecord.callerAvatar || '',
-      tag: `swarg-call-${socket.userId}`,
-      url: `/?incoming_call=${socket.userId}`,
+      tag: `swarg-call-${callerId}`,
+      url: `/?incoming_call=${callerId}`,
       requireInteraction: true,
       renotify: true,
       isCall: true,
       urgency: 'high',
-      ttl: 30
+      ttl: 35
     };
     stopCallRingingPush(calleeId);
     sendPushToUser(calleeId, callPushPayload);
     sendFcmToUser(calleeId, {
       type: 'incoming_call',
-      callerName: callRecord.callerName || 'Swarg Social',
-      callType: callRecord.callType || 'audio',
-      callId: String(socket.userId)
+      callerName,
+      callType,
+      callId: callerId
     }).catch(() => {});
 
-    // Multi-pulse high-priority push loop so Android phone rings/vibrates repeatedly (~32s) until answered or ended
     let pulseCount = 0;
     const iv = setInterval(() => {
       pulseCount += 1;
       const cur = pendingCalls.get(calleeId);
-      if (!cur || cur.createdAt !== createdAt || pulseCount >= 6) {
+      if (!cur || cur.createdAt !== createdAt || pulseCount >= 7) {
         stopCallRingingPush(calleeId);
         return;
       }
@@ -917,12 +992,25 @@ io.on('connection', (socket) => {
     callPushIntervals.set(calleeId, iv);
   });
 
-  socket.on('call:answer', (data) => {
+  socket.on('call:answer', async (data) => {
     if (!data?.to || !data?.answer) return;
-    stopCallRingingPush(socket.userId.toString());
-    pendingCalls.delete(socket.userId.toString());
-    sendFcmToUser(socket.userId.toString(), { type: 'call_ended' }).catch(() => {});
-    io.to(data.to.toString()).emit('call:answer', { from: socket.userId, answer: data.answer });
+    const me = socket.userId.toString();
+    const callerId = data.to.toString();
+    clearCallTimeout(me);
+    stopCallRingingPush(me);
+    pendingCalls.delete(me);
+    sendFcmToUser(me, { type: 'call_ended' }).catch(() => {});
+    const key = callPairKey(me, callerId);
+    const rec = activeCallRecords.get(key);
+    if (rec) {
+      rec.answeredAt = Date.now();
+      if (rec.logId) {
+        CallLog.findByIdAndUpdate(rec.logId, {
+          $set: { status: 'answered', answeredAt: new Date(rec.answeredAt), seenByCallee: true }
+        }).catch(() => {});
+      }
+    }
+    io.to(callerId).emit('call:answer', { from: me, answer: data.answer });
   });
 
   socket.on('call:ice', (data) => {
@@ -935,15 +1023,43 @@ io.on('connection', (socket) => {
     io.to(targetId).emit('call:ice', { from: socket.userId, candidate: data.candidate });
   });
 
-  socket.on('call:end', (data) => {
+  socket.on('call:end', async (data) => {
     if (!data?.to) return;
+    const me = socket.userId.toString();
     const targetId = data.to.toString();
+    const reason = data.reason || 'ended';
+    clearCallTimeout(targetId);
+    clearCallTimeout(me);
     stopCallRingingPush(targetId);
-    stopCallRingingPush(socket.userId.toString());
+    stopCallRingingPush(me);
+    const wasPendingOnTarget = pendingCalls.get(targetId);
+    const wasPendingOnMe = pendingCalls.get(me);
     pendingCalls.delete(targetId);
-    pendingCalls.delete(socket.userId.toString());
+    pendingCalls.delete(me);
     sendFcmToUser(targetId, { type: 'call_ended' }).catch(() => {});
-    io.to(targetId).emit('call:end', { from: socket.userId, reason: data.reason || 'ended' });
+    sendFcmToUser(me, { type: 'call_ended' }).catch(() => {});
+
+    let finalStatus = 'ended';
+    let missedCallee = null;
+    let callType = 'audio';
+    if (reason === 'declined') {
+      finalStatus = 'declined';
+    } else if (reason === 'busy') {
+      finalStatus = 'busy';
+    } else if (reason === 'no_answer') {
+      finalStatus = 'no_answer';
+      missedCallee = targetId;
+    } else if (wasPendingOnTarget && wasPendingOnTarget.from === me) {
+      // Caller hung up before callee answered -> missed call for callee
+      finalStatus = 'missed';
+      missedCallee = targetId;
+      callType = wasPendingOnTarget.callType || 'audio';
+    } else if (wasPendingOnMe && wasPendingOnMe.from === targetId) {
+      finalStatus = 'declined';
+      callType = wasPendingOnMe.callType || 'audio';
+    }
+    await finalizeCallLog(me, targetId, finalStatus, wasPendingOnTarget?.callerName, missedCallee, callType);
+    io.to(targetId).emit('call:end', { from: me, reason });
   });
 
   socket.on('disconnect', () => {
@@ -1645,6 +1761,67 @@ app.get('/api/users/all', authMiddleware, async (req, res) => {
     res.json(users.map(u => ({ ...u, isFollowing: followingSet.has(u._id.toString()) })));
   } catch (err) {
     res.status(500).json({ error: 'Server error' });
+  }
+});
+
+app.get('/api/calls/history', authMiddleware, async (req, res) => {
+  try {
+    const me = req.user._id;
+    const logs = await CallLog.find({ $or: [{ caller: me }, { callee: me }] })
+      .sort({ startedAt: -1 })
+      .limit(60)
+      .populate('caller', 'name username profilePic verified ownerBadge ssn')
+      .populate('callee', 'name username profilePic verified ownerBadge ssn')
+      .lean();
+
+    const items = logs
+      .filter(l => l.caller && l.callee)
+      .map(l => {
+        const isOutgoing = String(l.caller._id) === String(me);
+        const peer = isOutgoing ? l.callee : l.caller;
+        return {
+          _id: l._id,
+          direction: isOutgoing ? 'outgoing' : 'incoming',
+          callType: l.callType || 'audio',
+          status: l.status || 'ended',
+          startedAt: l.startedAt || l.createdAt,
+          answeredAt: l.answeredAt || null,
+          endedAt: l.endedAt || null,
+          durationSec: l.durationSec || 0,
+          seen: isOutgoing ? true : !!l.seenByCallee,
+          peer
+        };
+      });
+
+    const unseenMissedCount = items.filter(
+      it => it.direction === 'incoming' && (it.status === 'missed' || it.status === 'no_answer') && !it.seen
+    ).length;
+
+    res.json({ calls: items, unseenMissedCount });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/calls/history/mark-seen', authMiddleware, async (req, res) => {
+  try {
+    await CallLog.updateMany(
+      { callee: req.user._id, seenByCallee: false },
+      { $set: { seenByCallee: true } }
+    );
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.delete('/api/calls/history', authMiddleware, async (req, res) => {
+  try {
+    const me = req.user._id;
+    await CallLog.deleteMany({ $or: [{ caller: me }, { callee: me }] });
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
   }
 });
 
@@ -3081,6 +3258,27 @@ app.delete('/api/posts/:postId/comment/:commentId', authMiddleware, async (req, 
     res.json({ message: 'Deleted' });
   } catch (err) {
     res.status(500).json({ error: 'Server error' });
+  }
+});
+
+app.post('/api/posts/:postId/view', authMiddleware, async (req, res) => {
+  try {
+    if (!mongoose.Types.ObjectId.isValid(req.params.postId)) {
+      return res.status(400).json({ error: 'Invalid post ID' });
+    }
+    const post = await Post.findById(req.params.postId);
+    if (!post) return res.status(404).json({ error: 'Post not found' });
+    const uid = req.user._id.toString();
+    const alreadyViewed = (post.viewedBy || []).some(id => id.toString() === uid);
+    if (!alreadyViewed) {
+      post.viewedBy = post.viewedBy || [];
+      post.viewedBy.push(req.user._id);
+      post.views = Math.max((post.views || 0) + 1, post.viewedBy.length);
+      await post.save();
+    }
+    res.json({ views: post.views || 0 });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
   }
 });
 
