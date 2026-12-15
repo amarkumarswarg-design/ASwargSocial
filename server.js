@@ -904,7 +904,45 @@ app.post('/api/push/fcm-token', authMiddleware, async (req, res) => {
   }
 });
 
-// ---- Continue with Google (Native Google ID Token + Firebase ID Token + Auto-Register) ----
+
+// ---- Auto-detect Account Country (Instagram-style "Account based in ...") ----
+const _ipCountryCache = new Map();
+function countryCodeToName(code) {
+  try {
+    const c = String(code || '').trim().toUpperCase();
+    if (!/^[A-Z]{2}$/.test(c) || c === 'XX' || c === 'T1') return '';
+    const dn = new Intl.DisplayNames(['en'], { type: 'region' });
+    return dn.of(c) || '';
+  } catch { return ''; }
+}
+async function detectRequestCountry(req) {
+  try {
+    const hdrCode = req.headers['cf-ipcountry'] || req.headers['x-vercel-ip-country'] || req.headers['x-country-code'] || '';
+    const fromHdr = countryCodeToName(hdrCode);
+    if (fromHdr) return fromHdr;
+
+    const fwd = String(req.headers['x-forwarded-for'] || req.socket?.remoteAddress || '').split(',')[0].trim().replace(/^::ffff:/, '');
+    if (!fwd || fwd === '127.0.0.1' || fwd === '::1' || fwd.startsWith('10.') || fwd.startsWith('192.168.')) return '';
+    if (_ipCountryCache.has(fwd)) return _ipCountryCache.get(fwd);
+
+    const ctrl = new AbortController();
+    const t = setTimeout(() => ctrl.abort(), 3000);
+    const r = await fetch(`https://ipwho.is/${encodeURIComponent(fwd)}`, { signal: ctrl.signal });
+    clearTimeout(t);
+    if (r.ok) {
+      const j = await r.json();
+      const country = (j && j.success !== false && j.country) ? String(j.country).trim() : '';
+      if (country) {
+        if (_ipCountryCache.size > 500) _ipCountryCache.clear();
+        _ipCountryCache.set(fwd, country);
+        return country;
+      }
+    }
+  } catch {}
+  return '';
+}
+
+// ---- Continue with Google (Native Google ID Token + Firebase ID Token + Username Picker) ----
 const SWARG_GOOGLE_WEB_CLIENT_ID = '435874105859-jv5hk1phl0s0d6qgoi78v4aviq1u58e6.apps.googleusercontent.com';
 app.post('/api/auth/google', async (req, res) => {
   try {
@@ -920,7 +958,6 @@ app.post('/api/auth/google', async (req, res) => {
     let photoUrl = '';
 
     if (googleIdToken) {
-      // Verify Google ID Token directly via Google tokeninfo (Native Android Credential Manager & Web One-Tap)
       const tRes = await fetch(`https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(googleIdToken)}`);
       if (!tRes.ok) {
         return res.status(401).json({ error: 'Invalid Google sign-in token. Please try again.' });
@@ -945,39 +982,67 @@ app.post('/api/auth/google', async (req, res) => {
     }
     if (!googleUid) return res.status(401).json({ error: 'Invalid Google account data.' });
 
+    const detectedCountry = await detectRequestCountry(req);
     let user = await User.findOne({ $or: [{ googleUid }, ...(email ? [{ email }] : [])] });
+
     if (!user) {
-      let baseUser = (email ? email.split('@')[0] : displayName).toLowerCase().replace(/[^a-z0-9_]/g, '').slice(0, 16) || 'user';
-      let candidate = baseUser;
-      let tries = 0;
-      while (await User.findOne({ username: candidate }).lean()) {
-        tries += 1;
-        candidate = `${baseUser}${Math.floor(100 + Math.random() * 900)}`;
-        if (tries > 10) { candidate = `u${Date.now().toString(36)}`; break; }
+      const requestedUsername = String(req.body?.username || '').trim().toLowerCase().replace(/^@+/, '');
+      const requestedName = String(req.body?.name || '').trim();
+
+      // If user hasn't picked their @username yet, send a clean suggestion and ask them to pick one!
+      if (!requestedUsername) {
+        let baseUser = (email ? email.split('@')[0] : displayName).toLowerCase().replace(/[^a-z0-9_]/g, '').slice(0, 16) || 'user';
+        if (baseUser.length < 3) baseUser = `${baseUser}123`;
+        let suggested = baseUser;
+        let tries = 0;
+        while (await User.findOne({ username: suggested }).lean()) {
+          tries += 1;
+          suggested = `${baseUser.slice(0, 14)}${Math.floor(100 + Math.random() * 900)}`;
+          if (tries > 10) { suggested = `u${Date.now().toString(36)}`; break; }
+        }
+        return res.json({
+          needsUsername: true,
+          suggestedUsername: suggested,
+          name: displayName,
+          email,
+          photoUrl
+        });
       }
+
+      if (!/^[a-z0-9_]{3,20}$/.test(requestedUsername)) {
+        return res.status(400).json({ error: 'Username must be 3-20 characters (letters, numbers, underscore only).' });
+      }
+      const taken = await User.findOne({ username: requestedUsername }).lean();
+      if (taken) {
+        return res.status(400).json({ error: `@${requestedUsername} is already taken. Try another username.` });
+      }
+
       const ssn = await generateSSN();
       user = new User({
-        name: displayName,
-        username: candidate,
+        name: requestedName || displayName,
+        username: requestedUsername,
         password: crypto.randomBytes(24).toString('hex'),
         ssn,
         email: email || undefined,
         googleUid,
         profilePic: photoUrl,
+        accountCountry: detectedCountry || '',
         verified: false,
         ownerBadge: false,
         bio: '', work: '', education: '', location: '', relationship: '',
         privacy: { bio: 'public', work: 'public', education: 'public', location: 'public', relationship: 'public' }
       });
       await user.save();
-    } else if (!user.googleUid || (email && !user.email)) {
-      if (!user.googleUid) user.googleUid = googleUid;
-      if (email && !user.email) user.email = email;
-      if (!user.profilePic && photoUrl) user.profilePic = photoUrl;
-      await user.save();
+    } else {
+      let dirty = false;
+      if (!user.googleUid) { user.googleUid = googleUid; dirty = true; }
+      if (email && !user.email) { user.email = email; dirty = true; }
+      if (!user.profilePic && photoUrl) { user.profilePic = photoUrl; dirty = true; }
+      if (!user.accountCountry && detectedCountry) { user.accountCountry = detectedCountry; dirty = true; }
+      if (dirty) await user.save();
     }
 
-    const token = jwt.sign({ userId: user._id }, JWT_SECRET, { expiresIn: '30d' });
+    const token = generateToken(user);
     const safeUser = user.toObject();
     delete safeUser.password;
     res.json({ token, user: safeUser });
@@ -1000,6 +1065,7 @@ app.post('/api/auth/register', async (req, res) => {
     }
 
     const ssn = await generateSSN();
+    const regCountry = await detectRequestCountry(req);
     let profilePicUrl = '', profilePicPublicId = '';
 
     if (profilePic?.startsWith('data:image')) {
@@ -1020,6 +1086,7 @@ app.post('/api/auth/register', async (req, res) => {
       username: cleanUsername,
       password,
       ssn,
+      accountCountry: regCountry || '',
       profilePic: profilePicUrl,
       profilePicPublicId,
       verified: false,
@@ -1138,6 +1205,7 @@ app.post('/api/auth/ai-test', async (req, res) => {
 });
 
 app.get('/api/auth/me', authMiddleware, async (req, res) => {
+  if (!req.user.accountCountry) { detectRequestCountry(req).then(c => { if (c) User.updateOne({ _id: req.user._id }, { $set: { accountCountry: c } }).catch(() => {}); }).catch(() => {}); }
   try {
     const rawExtra = await User.collection.findOne(
       { _id: req.user._id },

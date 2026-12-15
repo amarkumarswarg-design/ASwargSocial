@@ -2395,12 +2395,21 @@ async function loadProfile(identifier) {
       ? `style="background-image:url('${escapeHtml(user.coverBanner)}')"`
       : '';
 
+    const joinedDateObj = user.createdAt
+      ? new Date(user.createdAt)
+      : (user._id && String(user._id).length >= 8 ? new Date(parseInt(String(user._id).slice(0, 8), 16) * 1000) : null);
+    const joinedText = (joinedDateObj && !isNaN(joinedDateObj.getTime()))
+      ? `Joined ${joinedDateObj.toLocaleDateString('en-US', { month: 'long', year: 'numeric' })}`
+      : '';
+
     const detailRows = [
       user.bio ? `<div class="detail-item"><i class="fas fa-quote-left"></i><span>${escapeHtml(user.bio)}</span></div>` : '',
       user.work ? `<div class="detail-item"><i class="fas fa-briefcase"></i><span>${escapeHtml(user.work)}</span></div>` : '',
       user.education ? `<div class="detail-item"><i class="fas fa-graduation-cap"></i><span>${escapeHtml(user.education)}</span></div>` : '',
       user.location ? `<div class="detail-item"><i class="fas fa-map-marker-alt"></i><span>${escapeHtml(user.location)}</span></div>` : '',
-      user.relationship ? `<div class="detail-item"><i class="fas fa-heart"></i><span>${escapeHtml(user.relationship)}</span></div>` : ''
+      user.relationship ? `<div class="detail-item"><i class="fas fa-heart"></i><span>${escapeHtml(user.relationship)}</span></div>` : '',
+      joinedText ? `<div class="detail-item"><i class="fas fa-calendar-alt" style="color:var(--accent-primary);"></i><span>${escapeHtml(joinedText)}</span></div>` : '',
+      user.accountCountry ? `<div class="detail-item"><i class="fas fa-globe-asia" style="color:#4ade80;"></i><span>Account based in <strong>${escapeHtml(user.accountCountry)}</strong></span></div>` : ''
     ].filter(Boolean).join('');
 
     const ownerQuickBar = isOwner() && !isOwn ? `
@@ -3768,7 +3777,65 @@ function isRunningInsideSwargApk() {
   return Boolean(window.SwargNative) || /SwargSocialAndroid/i.test(navigator.userAgent || '');
 }
 
-async function finishGoogleTokenLogin(payload) {
+let pendingGoogleAuthPayload = null;
+
+function openGoogleUsernameModal(info) {
+  let existing = document.getElementById('google-username-modal');
+  if (existing) existing.remove();
+  const wrap = document.createElement('div');
+  wrap.id = 'google-username-modal';
+  wrap.style.cssText = 'position:fixed;inset:0;z-index:9999;background:rgba(5,8,20,0.82);backdrop-filter:blur(8px);display:flex;align-items:center;justify-content:center;padding:18px;';
+  wrap.innerHTML = `
+    <div style="width:100%;max-width:380px;background:var(--bg-card,#111827);border:1px solid rgba(255,255,255,0.14);border-radius:18px;padding:22px;box-shadow:0 20px 50px rgba(0,0,0,0.5);">
+      <h3 style="margin:0 0 6px;font-size:1.15rem;color:#fff;">Choose your @username</h3>
+      <p style="margin:0 0 14px;font-size:0.84rem;color:var(--text-secondary,#9ca3af);">Pick a unique Swarg Social handle for ${escapeHtml(info.email || 'your Google account')}.</p>
+      <label style="display:block;font-size:0.78rem;color:var(--text-secondary,#9ca3af);margin-bottom:4px;">Display Name</label>
+      <input id="g-pick-name" type="text" value="${escapeHtml(info.name || '')}" maxlength="40" style="width:100%;padding:11px 13px;border-radius:11px;border:1px solid rgba(255,255,255,0.16);background:rgba(255,255,255,0.06);color:#fff;margin-bottom:12px;font-size:0.94rem;box-sizing:border-box;">
+      <label style="display:block;font-size:0.78rem;color:var(--text-secondary,#9ca3af);margin-bottom:4px;">Username (letters, numbers, _)</label>
+      <div style="display:flex;align-items:center;border-radius:11px;border:1px solid rgba(255,255,255,0.16);background:rgba(255,255,255,0.06);padding:0 12px;margin-bottom:8px;">
+        <span style="color:#a78bfa;font-weight:700;margin-right:4px;">@</span>
+        <input id="g-pick-username" type="text" value="${escapeHtml(info.suggestedUsername || '')}" maxlength="20" autocapitalize="none" autocomplete="off" style="flex:1;padding:11px 0;border:none;background:transparent;color:#fff;font-size:0.94rem;outline:none;">
+      </div>
+      <div id="g-pick-err" style="min-height:18px;font-size:0.8rem;color:#f87171;margin-bottom:10px;"></div>
+      <div style="display:flex;gap:10px;">
+        <button type="button" id="g-pick-cancel" style="flex:1;padding:11px;border-radius:11px;border:1px solid rgba(255,255,255,0.16);background:transparent;color:#d1d5db;font-weight:600;cursor:pointer;">Cancel</button>
+        <button type="button" id="g-pick-submit" style="flex:2;padding:11px;border-radius:11px;border:none;background:linear-gradient(135deg,#6366f1,#8b5cf6);color:#fff;font-weight:600;cursor:pointer;">Continue</button>
+      </div>
+    </div>
+  `;
+  document.body.appendChild(wrap);
+  const nameIn = wrap.querySelector('#g-pick-name');
+  const userIn = wrap.querySelector('#g-pick-username');
+  const errEl = wrap.querySelector('#g-pick-err');
+  const submitBtn = wrap.querySelector('#g-pick-submit');
+  wrap.querySelector('#g-pick-cancel').onclick = () => {
+    pendingGoogleAuthPayload = null;
+    wrap.remove();
+    const gBtn = document.getElementById('google-auth-btn');
+    if (gBtn) { gBtn.disabled = false; gBtn.style.opacity = '1'; }
+  };
+  submitBtn.onclick = async () => {
+    const uname = String(userIn.value || '').trim().toLowerCase().replace(/[^a-z0-9_]/g, '');
+    const dname = String(nameIn.value || '').trim();
+    userIn.value = uname;
+    if (!/^[a-z0-9_]{3,20}$/.test(uname)) {
+      errEl.textContent = 'Username must be 3-20 chars (a-z, 0-9, _).';
+      return;
+    }
+    errEl.textContent = '';
+    submitBtn.disabled = true;
+    submitBtn.textContent = 'Creating...';
+    const ok = await finishGoogleTokenLogin({ ...pendingGoogleAuthPayload, username: uname, name: dname }, errEl);
+    if (ok) {
+      wrap.remove();
+    } else {
+      submitBtn.disabled = false;
+      submitBtn.textContent = 'Continue';
+    }
+  };
+}
+
+async function finishGoogleTokenLogin(payload, modalErrEl = null) {
   const btn = document.getElementById('google-auth-btn');
   try {
     const res = await fetch('/api/auth/google', {
@@ -3778,13 +3845,31 @@ async function finishGoogleTokenLogin(payload) {
     });
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || 'Google login failed');
-    localStorage.setItem('token', data.token);
-    if (typeof token !== 'undefined') { try { token = data.token; } catch {} }
-    if (typeof currentUser !== 'undefined') { try { currentUser = data.user; } catch {} }
-    window.location.reload();
-  } catch (err) {
-    showToast(err?.message || 'Google Sign-In failed.', 'error');
+
+    if (data.needsUsername) {
+      pendingGoogleAuthPayload = payload;
+      openGoogleUsernameModal(data);
+      return false;
+    }
+
+    token = data.token;
+    localStorage.setItem('token', token);
+    localStorage.setItem('swarg_user', JSON.stringify(data.user));
+    currentUser = data.user;
     if (btn) { btn.disabled = false; btn.style.opacity = '1'; }
+    if (typeof enterMainApp === 'function') {
+      enterMainApp();
+    } else {
+      window.location.reload();
+    }
+    showToast(`Welcome, ${data.user.name || data.user.username}!`, 'success');
+    return true;
+  } catch (err) {
+    const msg = err?.message || 'Google Sign-In failed.';
+    if (modalErrEl) modalErrEl.textContent = msg;
+    else showToast(msg, 'error');
+    if (btn) { btn.disabled = false; btn.style.opacity = '1'; }
+    return false;
   }
 }
 

@@ -9,6 +9,7 @@ const userSchema = new mongoose.Schema({
   email: { type: String, sparse: true, trim: true, lowercase: true },
   googleUid: { type: String, sparse: true, trim: true },
   fcmTokens: [{ type: String }],
+  accountCountry: { type: String, default: '' },
   profilePic: { type: String, default: '' },
   profilePicPublicId: { type: String, default: '' },
   isBroadcast: { type: Boolean, default: false },
