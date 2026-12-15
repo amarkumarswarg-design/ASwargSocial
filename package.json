@@ -1,6 +1,6 @@
 {
   "name": "swarg-social-backend",
-  "version": "5.0.0",
+  "version": "7.0.0",
   "description": "Backend for Swarg Social \u2013 premium social platform",
   "main": "server.js",
   "scripts": {
@@ -15,7 +15,8 @@
     "jsonwebtoken": "^9.0.2",
     "mongoose": "^7.5.0",
     "socket.io": "^4.7.2",
-    "web-push": "^3.6.7"
+    "web-push": "^3.6.7",
+    "firebase-admin": "^12.5.0"
   },
   "devDependencies": {
     "nodemon": "^3.0.1"

@@ -1,4 +1,4 @@
-const CACHE_NAME = 'swarg-cache-v6.5';
+const CACHE_NAME = 'swarg-cache-v7.0';
 
 self.addEventListener('install', (event) => {
   self.skipWaiting();

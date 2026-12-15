@@ -3732,3 +3732,160 @@ function cycleSwargAudioSpeed(speedBtn) {
   audio.playbackRate = next;
   speedBtn.textContent = `${next}x`;
 }
+
+
+// ========== v7.0: Firebase Google Sign-In, Native APK Bridge & Smart Live Refresh ==========
+const SWARG_FIREBASE_CONFIG = {
+  apiKey: "AIzaSyDHcvDPwTByJd7qp4-nJU2oJXxGpAyzJmg",
+  authDomain: "swarg-social-97fb3.firebaseapp.com",
+  projectId: "swarg-social-97fb3",
+  storageBucket: "swarg-social-97fb3.firebasestorage.app",
+  messagingSenderId: "435874105859",
+  appId: "1:435874105859:web:bdb41599aaafcc0b855c36"
+};
+
+let swargFirebaseAuth = null;
+function getSwargFirebaseAuth() {
+  if (swargFirebaseAuth) return swargFirebaseAuth;
+  try {
+    if (window.firebase && window.firebase.apps) {
+      if (!window.firebase.apps.length) {
+        window.firebase.initializeApp(SWARG_FIREBASE_CONFIG);
+      }
+      swargFirebaseAuth = window.firebase.auth();
+      return swargFirebaseAuth;
+    }
+  } catch (e) {
+    console.warn('Firebase Web init warning:', e.message);
+  }
+  return null;
+}
+
+async function completeGoogleBackendLogin(fbUser) {
+  if (!fbUser) return;
+  const idToken = await fbUser.getIdToken();
+  const res = await fetch('/api/auth/google', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ idToken })
+  });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error || 'Google login failed');
+  localStorage.setItem('token', data.token);
+  if (typeof token !== 'undefined') { try { token = data.token; } catch {} }
+  if (typeof currentUser !== 'undefined') { try { currentUser = data.user; } catch {} }
+  window.location.reload();
+}
+
+async function signInWithGoogleSwarg() {
+  const btn = document.getElementById('google-auth-btn');
+  const auth = getSwargFirebaseAuth();
+  if (!auth) {
+    return showToast('Google Sign-In is still loading, please try again in a second.', 'warning');
+  }
+  const provider = new window.firebase.auth.GoogleAuthProvider();
+  provider.setCustomParameters({ prompt: 'select_account' });
+  if (btn) { btn.disabled = true; btn.style.opacity = '0.7'; }
+  try {
+    const result = await auth.signInWithPopup(provider);
+    await completeGoogleBackendLogin(result.user);
+  } catch (err) {
+    if (err?.code === 'auth/popup-blocked' || err?.code === 'auth/operation-not-supported-in-this-environment') {
+      try {
+        await auth.signInWithRedirect(provider);
+        return;
+      } catch (re) {
+        showToast(re?.message || 'Google Sign-In failed.', 'error');
+      }
+    } else if (err?.code !== 'auth/popup-closed-by-user' && err?.code !== 'auth/cancelled-popup-request') {
+      showToast(err?.message || 'Google Sign-In failed.', 'error');
+    }
+    if (btn) { btn.disabled = false; btn.style.opacity = '1'; }
+  }
+}
+
+// Handle redirect result if mobile browser/WebView used redirect flow
+(function handleGoogleRedirectReturn() {
+  const auth = getSwargFirebaseAuth();
+  if (!auth) return;
+  auth.getRedirectResult().then(async (res) => {
+    if (res && res.user && !localStorage.getItem('token')) {
+      await completeGoogleBackendLogin(res.user);
+    }
+  }).catch(() => {});
+})();
+
+// Hide "Download Android App" buttons inside the official Android APK; update direct link on Web
+(function setupWebDownloadButtons() {
+  const isNativeApk = Boolean(window.SwargNative) || /SwargSocialAndroid/i.test(navigator.userAgent || '');
+  const btns = document.querySelectorAll('.web-only-apk-btn');
+  if (isNativeApk) {
+    btns.forEach(el => { el.style.display = 'none'; });
+    return;
+  }
+  fetch('/api/app/download-info').then(r => r.ok ? r.json() : null).then(info => {
+    if (info && info.url) {
+      btns.forEach(el => { el.setAttribute('href', info.url); });
+    }
+  }).catch(() => {});
+})();
+
+// Register Native Android FCM Token with Server
+let lastRegisteredFcmToken = '';
+window.onSwargFcmToken = async function(fcmToken) {
+  const t = String(fcmToken || '').trim();
+  const authTok = localStorage.getItem('token');
+  if (!t || !authTok || t === lastRegisteredFcmToken) return;
+  try {
+    const res = await fetch('/api/push/fcm-token', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${authTok}` },
+      body: JSON.stringify({ token: t })
+    });
+    if (res.ok) lastRegisteredFcmToken = t;
+  } catch {}
+};
+
+// Auto-sync FCM token after login/startup if running in Native APK
+setInterval(() => {
+  try {
+    if (window.SwargNative && typeof window.SwargNative.getFcmToken === 'function' && localStorage.getItem('token')) {
+      const t = window.SwargNative.getFcmToken();
+      if (t) window.onSwargFcmToken(t);
+    }
+  } catch {}
+}, 4000);
+
+// Native Lock-Screen Answer Call Hook
+window.onNativeCallAnswer = function() {
+  try {
+    if (typeof acceptIncomingCall === 'function') {
+      setTimeout(() => { try { acceptIncomingCall(); } catch {} }, 400);
+    }
+  } catch {}
+};
+
+// Smart Live Refresh (Never kicks user from inside a Chat back to Home!)
+window.swargSoftRefresh = async function() {
+  try {
+    if (typeof activeChat !== 'undefined' && activeChat) {
+      if (activeChat.type === 'private' && activeChat.user && typeof openPrivateChat === 'function') {
+        await openPrivateChat(activeChat.user, activeChat.chatId || null);
+        return true;
+      }
+      if (activeChat.type === 'group' && activeChat.group && typeof openGroupChat === 'function') {
+        await openGroupChat(activeChat.group);
+        return true;
+      }
+    }
+    const chatsTabActive = document.querySelector('.nav-btn[data-view="chats"].active');
+    if (chatsTabActive && typeof loadChatsList === 'function') {
+      await loadChatsList();
+      return true;
+    }
+    if (typeof loadFeed === 'function') {
+      await loadFeed(true);
+    }
+  } catch {}
+  return true;
+};

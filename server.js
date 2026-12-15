@@ -228,7 +228,89 @@ if (webpush && VAPID_PUBLIC_KEY && VAPID_PRIVATE_KEY) {
   }
 }
 
+
+// ========== Firebase Admin SDK (FCM Lock-Screen Call Ring + Google Sign-In) ==========
+let firebaseAdmin = null;
+let firebaseReady = false;
+try {
+  firebaseAdmin = require('firebase-admin');
+  const rawSa = process.env.FIREBASE_SERVICE_ACCOUNT || '';
+  if (rawSa.trim()) {
+    let saObj = null;
+    try {
+      saObj = JSON.parse(rawSa);
+    } catch {
+      saObj = JSON.parse(Buffer.from(rawSa.trim(), 'base64').toString('utf8'));
+    }
+    if (saObj && saObj.project_id && saObj.private_key) {
+      if (!firebaseAdmin.apps.length) {
+        firebaseAdmin.initializeApp({
+          credential: firebaseAdmin.credential.cert(saObj)
+        });
+      }
+      firebaseReady = true;
+      console.log('🔥 Firebase Admin SDK ready (project:', saObj.project_id + ')');
+    }
+  } else {
+    console.log('ℹ️ FIREBASE_SERVICE_ACCOUNT env not set yet — FCM/Google Auth waiting for env var.');
+  }
+} catch (fbErr) {
+  console.warn('⚠️ Firebase Admin init skipped:', fbErr.message);
+}
+
+async function sendFcmToUser(userId, dataPayload = {}) {
+  if (!firebaseReady || !firebaseAdmin || !userId) return { sent: 0 };
+  try {
+    const uid = typeof userId === 'string' && mongoose.Types.ObjectId.isValid(userId)
+      ? new mongoose.Types.ObjectId(userId) : userId;
+    const rawUser = await mongoose.connection.collection('users').findOne(
+      { _id: uid },
+      { projection: { fcmTokens: 1 } }
+    );
+    const tokens = Array.isArray(rawUser?.fcmTokens) ? rawUser.fcmTokens.filter(Boolean) : [];
+    if (!tokens.length) return { sent: 0 };
+
+    const stringData = {};
+    for (const [k, v] of Object.entries(dataPayload)) {
+      if (v !== undefined && v !== null) stringData[k] = String(v);
+    }
+
+    const res = await firebaseAdmin.messaging().sendEachForMulticast({
+      tokens,
+      data: stringData,
+      android: {
+        priority: 'high',
+        ttl: dataPayload.type === 'incoming_call' ? 30000 : 86400000
+      }
+    });
+
+    // Prune invalid tokens automatically
+    const badTokens = [];
+    res.responses.forEach((r, idx) => {
+      if (!r.success && r.error && (
+        r.error.code === 'messaging/registration-token-not-registered' ||
+        r.error.code === 'messaging/invalid-registration-token'
+      )) {
+        badTokens.push(tokens[idx]);
+      }
+    });
+    if (badTokens.length) {
+      await mongoose.connection.collection('users').updateOne(
+        { _id: uid },
+        { $pull: { fcmTokens: { $in: badTokens } } }
+      );
+    }
+    return { sent: res.successCount, failed: res.failureCount };
+  } catch (err) {
+    console.error('FCM send error:', err.message);
+    return { sent: 0, error: err.message };
+  }
+}
+
 async function sendPushToUser(userId, { title = 'Swarg Social', body = '', icon = '', url = '/', tag = 'swarg-push', requireInteraction = false, renotify = false, isCall = false, urgency = 'normal', ttl = 86400 } = {}) {
+  if (!isCall && firebaseReady && userId) {
+    sendFcmToUser(userId, { type: 'message', title, body, url }).catch(() => {});
+  }
   if (!pushEnabled || !webpush || !userId) {
     return { totalSubs: 0, sent: 0, failed: 0, errors: ['Push not enabled on server'] };
   }
@@ -719,6 +801,12 @@ io.on('connection', (socket) => {
     };
     stopCallRingingPush(calleeId);
     sendPushToUser(calleeId, callPushPayload);
+    sendFcmToUser(calleeId, {
+      type: 'incoming_call',
+      callerName: callRecord.callerName || 'Swarg Social',
+      callType: callRecord.callType || 'audio',
+      callId: String(socket.userId)
+    }).catch(() => {});
 
     // Multi-pulse high-priority push loop so Android phone rings/vibrates repeatedly (~32s) until answered or ended
     let pulseCount = 0;
@@ -738,6 +826,7 @@ io.on('connection', (socket) => {
     if (!data?.to || !data?.answer) return;
     stopCallRingingPush(socket.userId.toString());
     pendingCalls.delete(socket.userId.toString());
+    sendFcmToUser(socket.userId.toString(), { type: 'call_ended' }).catch(() => {});
     io.to(data.to.toString()).emit('call:answer', { from: socket.userId, answer: data.answer });
   });
 
@@ -758,6 +847,7 @@ io.on('connection', (socket) => {
     stopCallRingingPush(socket.userId.toString());
     pendingCalls.delete(targetId);
     pendingCalls.delete(socket.userId.toString());
+    sendFcmToUser(targetId, { type: 'call_ended' }).catch(() => {});
     io.to(targetId).emit('call:end', { from: socket.userId, reason: data.reason || 'ended' });
   });
 
@@ -775,6 +865,101 @@ io.on('connection', (socket) => {
 });
 
 // ========== API Routes ==========
+
+
+// ---- Official Android APK Download Info (Public, cached 10 min) ----
+let cachedApkInfo = { ts: 0, url: 'https://github.com/amarkumarswarg-design/SwargSocial-Android/releases/latest', version: 'Latest' };
+app.get('/api/app/download-info', async (req, res) => {
+  try {
+    if (Date.now() - cachedApkInfo.ts > 600000) {
+      const ghRes = await fetch('https://api.github.com/repos/amarkumarswarg-design/SwargSocial-Android/releases/latest', {
+        headers: { 'Accept': 'application/vnd.github+json', 'User-Agent': 'SwargSocial-Server' }
+      });
+      if (ghRes.ok) {
+        const rel = await ghRes.json();
+        const apkAsset = (rel.assets || []).find(a => (a.name || '').endsWith('.apk'));
+        cachedApkInfo = {
+          ts: Date.now(),
+          url: apkAsset?.browser_download_url || rel.html_url || cachedApkInfo.url,
+          version: rel.tag_name || 'Latest'
+        };
+      }
+    }
+  } catch {}
+  res.json({ url: cachedApkInfo.url, version: cachedApkInfo.version });
+});
+
+// ---- Save Native Android FCM Token ----
+app.post('/api/push/fcm-token', authMiddleware, async (req, res) => {
+  try {
+    const token = String(req.body?.token || '').trim();
+    if (!token || token.length < 20) return res.status(400).json({ error: 'Invalid FCM token' });
+    await mongoose.connection.collection('users').updateOne(
+      { _id: req.user._id },
+      { $addToSet: { fcmTokens: token } }
+    );
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ error: 'Failed to save FCM token' });
+  }
+});
+
+// ---- Continue with Google (Firebase ID Token Auth + Auto-Register) ----
+app.post('/api/auth/google', async (req, res) => {
+  try {
+    if (!firebaseReady || !firebaseAdmin) {
+      return res.status(503).json({ error: 'Google Sign-In is being configured on server (FIREBASE_SERVICE_ACCOUNT missing).' });
+    }
+    const idToken = String(req.body?.idToken || '').trim();
+    if (!idToken) return res.status(400).json({ error: 'Missing Google ID token' });
+
+    const decoded = await firebaseAdmin.auth().verifyIdToken(idToken);
+    const googleUid = decoded.uid;
+    const email = (decoded.email || '').trim().toLowerCase();
+    const displayName = (decoded.name || (email ? email.split('@')[0] : 'Swarg User')).trim();
+    const photoUrl = decoded.picture || '';
+
+    let user = await User.findOne({ $or: [{ googleUid }, ...(email ? [{ email }] : [])] });
+    if (!user) {
+      let baseUser = (email ? email.split('@')[0] : displayName).toLowerCase().replace(/[^a-z0-9_]/g, '').slice(0, 16) || 'user';
+      let candidate = baseUser;
+      let tries = 0;
+      while (await User.findOne({ username: candidate }).lean()) {
+        tries += 1;
+        candidate = `${baseUser}${Math.floor(100 + Math.random() * 900)}`;
+        if (tries > 10) { candidate = `u${Date.now().toString(36)}`; break; }
+      }
+      const ssn = await generateSSN();
+      user = new User({
+        name: displayName,
+        username: candidate,
+        password: crypto.randomBytes(24).toString('hex'),
+        ssn,
+        email: email || undefined,
+        googleUid,
+        profilePic: photoUrl,
+        verified: false,
+        ownerBadge: false,
+        bio: '', work: '', education: '', location: '', relationship: '',
+        privacy: { bio: 'public', work: 'public', education: 'public', location: 'public', relationship: 'public' }
+      });
+      await user.save();
+    } else if (!user.googleUid || (email && !user.email)) {
+      if (!user.googleUid) user.googleUid = googleUid;
+      if (email && !user.email) user.email = email;
+      if (!user.profilePic && photoUrl) user.profilePic = photoUrl;
+      await user.save();
+    }
+
+    const token = jwt.sign({ userId: user._id }, JWT_SECRET, { expiresIn: '30d' });
+    const safeUser = user.toObject();
+    delete safeUser.password;
+    res.json({ token, user: safeUser });
+  } catch (err) {
+    console.error('Google auth error:', err.message);
+    res.status(401).json({ error: 'Google sign-in failed. Please try again.' });
+  }
+});
 
 // ---- Auth ----
 app.post('/api/auth/register', async (req, res) => {
