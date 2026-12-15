@@ -1539,6 +1539,7 @@ function saveCurrentViewCache() {
     if (area && currentView && !activeChat && area.innerHTML && !area.querySelector('.skeleton-card')) {
       const key = currentView === 'profile' ? `profile:${window._lastViewedProfileId || currentUser?._id}` : currentView;
       window._swargViewCache[key] = area.innerHTML;
+      try { if (area.innerHTML.length < 180000) localStorage.setItem('swarg_vcache_' + key, area.innerHTML); } catch {}
     }
   } catch {}
 }
@@ -1556,7 +1557,7 @@ function switchView(view) {
   }
   const area = document.getElementById('content-area');
   const cacheKey = view === 'profile' ? `profile:${currentUser?._id}` : view;
-  const cachedHtml = window._swargViewCache[cacheKey];
+  const cachedHtml = window._swargViewCache[cacheKey] || localStorage.getItem('swarg_vcache_' + cacheKey);
   if (area && cachedHtml) {
     area.innerHTML = cachedHtml;
   }
@@ -1832,7 +1833,7 @@ function renderPostCard(post) {
         </div>
       </div>
 
-      ${post.content ? `<div class="post-content" id="post-content-${post._id}">${formatPostText(post.content)}</div>` : ''}
+      ${post.content ? `<div class="post-content" id="post-content-${post._id}" onclick="handlePostMediaTap(event, '${post._id}')">${formatPostText(post.content)}</div>` : ''}
       ${mediaHtml}
       ${renderPollHtml(post._id, post.poll)}
       ${renderReactionsBarHtml(post._id, post.reactions || [])}
@@ -1846,6 +1847,10 @@ function renderPostCard(post) {
           <i class="far fa-comment"></i>
           <span class="comment-count" id="comment-count-${post._id}">${(post.comments || []).length}</span>
         </button>
+        <span class="post-views-pill" title="Post Views">
+          <i class="far fa-eye"></i>
+          <span class="view-count" id="view-count-${post._id}">${Math.max(post.views || 0, (post.viewedBy || []).length)}</span>
+        </span>
         <button type="button" class="bookmark-btn ${isBookmarked ? 'bookmarked' : ''}" onclick="toggleBookmark('${post._id}', this)">
           <i class="${isBookmarked ? 'fas' : 'far'} fa-bookmark"></i>
         </button>
@@ -2477,6 +2482,8 @@ async function loadProfile(identifier, silent = false) {
       </div>
     ` : '';
 
+    window._lastProfilePosts = Array.isArray(posts) ? posts : [];
+    window._lastProfileIsOwn = isOwn;
     const broadcastCard = isOwn && isOwner() ? `
       <div class="user-item" style="margin-bottom:14px;" onclick="openOwnerPanel()">
         <div class="default-avatar" style="width:48px;height:48px;font-size:20px;background:linear-gradient(135deg,#0095F6,#6366f1);">S</div>
@@ -2537,6 +2544,12 @@ async function loadProfile(identifier, silent = false) {
       ${detailRows ? `<div class="profile-details">${detailRows}</div>` : ''}
       ${broadcastCard}
 
+      ${!isLockedForMe ? `
+        <div class="profile-tabs-bar">
+          <button type="button" class="profile-tab-btn active" onclick="switchProfileSubTab('posts', this)"><i class="fas fa-th-large"></i> Posts</button>
+          <button type="button" class="profile-tab-btn" onclick="switchProfileSubTab('media', this)"><i class="fas fa-photo-video"></i> Media</button>
+          <button type="button" class="profile-tab-btn" onclick="switchProfileSubTab('saved', this)"><i class="fas fa-bookmark"></i> ${isOwn ? 'Saved' : 'Liked'}</button>
+        </div>` : ''}
       <div id="profile-posts">
         ${isLockedForMe
           ? `<div class="private-lock-card"><i class="fas fa-lock"></i><h3>This Account is Private</h3><p style="color:var(--text-secondary);font-size:0.88rem;margin-top:6px;">Follow @${escapeHtml(user.username)} to see their posts and updates.</p></div>`
@@ -4357,3 +4370,148 @@ async function ownerToggleCustomLocation(userId, enable) {
     showToast(err?.message || 'Failed', 'error');
   }
 }
+
+
+// ---- v7.6 Post View Auto-Tracker + Profile Sub-Tabs + Share-to-Chat + Smart Back Handler ----
+const _swargViewedPosts = new Set();
+const _swargPostObserver = ('IntersectionObserver' in window) ? new IntersectionObserver((entries) => {
+  entries.forEach(entry => {
+    if (!entry.isIntersecting) return;
+    const pid = entry.target.getAttribute('data-post-id');
+    if (!pid || _swargViewedPosts.has(pid) || !localStorage.getItem('token')) return;
+    _swargViewedPosts.add(pid);
+    apiFetch(`/api/posts/${pid}/view`, { method: 'POST' }).then(res => {
+      const el = document.getElementById(`view-count-${pid}`);
+      if (el && res && typeof res.views === 'number') el.textContent = res.views;
+    }).catch(() => {});
+  });
+}, { threshold: 0.45 }) : null;
+
+setInterval(() => {
+  if (!_swargPostObserver) return;
+  document.querySelectorAll('.post-card[data-post-id]').forEach(card => {
+    if (!card.dataset.viewObs) {
+      card.dataset.viewObs = '1';
+      _swargPostObserver.observe(card);
+    }
+  });
+}, 1200);
+
+function switchProfileSubTab(tab, btnEl) {
+  document.querySelectorAll('.profile-tab-btn').forEach(b => b.classList.remove('active'));
+  if (btnEl) btnEl.classList.add('active');
+  const box = document.getElementById('profile-posts');
+  if (!box) return;
+  const all = window._lastProfilePosts || [];
+  if (tab === 'posts') {
+    box.innerHTML = all.length ? all.map(renderPostCard).join('') : '<div class="empty-state">No posts yet.</div>';
+  } else if (tab === 'media') {
+    const mediaPosts = all.filter(p => Array.isArray(p.media) && p.media.length > 0);
+    box.innerHTML = mediaPosts.length ? mediaPosts.map(renderPostCard).join('') : '<div class="empty-state">No photo or video posts yet.</div>';
+  } else if (tab === 'saved') {
+    if (window._lastProfileIsOwn) {
+      box.innerHTML = renderSkeletons(2);
+      apiFetch('/api/bookmarks').then(list => {
+        const arr = Array.isArray(list) ? list : (list?.posts || []);
+        box.innerHTML = arr.length ? arr.map(renderPostCard).join('') : '<div class="empty-state">No saved posts yet.</div>';
+      }).catch(() => { box.innerHTML = '<div class="empty-state">No saved posts yet.</div>'; });
+    } else {
+      const liked = all.filter(p => (p.likes || []).length > 0);
+      box.innerHTML = liked.length ? liked.map(renderPostCard).join('') : '<div class="empty-state">No liked posts yet.</div>';
+    }
+  }
+}
+
+// Upgraded Share Post -> Send directly to Swarg Chat or Copy/Share Link
+const _origSharePost = typeof sharePost === 'function' ? sharePost : null;
+window.sharePost = async function(postId, authorName) {
+  let existing = document.getElementById('share-chat-sheet');
+  if (existing) existing.remove();
+  const postText = (document.getElementById(`post-content-${postId}`)?.textContent || '').trim().slice(0, 140);
+  const shareUrl = `${window.location.origin}/?post=${postId}`;
+
+  const wrap = document.createElement('div');
+  wrap.id = 'share-chat-sheet';
+  wrap.style.cssText = 'position:fixed;inset:0;z-index:99999;background:rgba(0,0,0,0.72);backdrop-filter:blur(8px);display:flex;align-items:flex-end;justify-content:center;';
+  wrap.onclick = (e) => { if (e.target === wrap) wrap.remove(); };
+  wrap.innerHTML = `
+    <div style="width:100%;max-width:500px;background:var(--surface,#141419);color:var(--text,#fff);border-radius:24px 24px 0 0;padding:18px 16px 26px;border-top:1px solid var(--border,rgba(255,255,255,0.1));">
+      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:12px;">
+        <h3 style="margin:0;font-size:1.05rem;">Share Post</h3>
+        <button type="button" onclick="document.getElementById('share-chat-sheet').remove()" style="background:none;border:none;color:var(--text-secondary);font-size:1.25rem;cursor:pointer;">&times;</button>
+      </div>
+      <div id="share-chat-list" style="max-height:220px;overflow-y:auto;margin-bottom:12px;"><div style="font-size:0.84rem;color:var(--text-secondary);padding:8px 0;">Loading chats...</div></div>
+      <button type="button" id="share-copy-btn" class="btn-secondary" style="width:100%;padding:11px;border-radius:12px;font-weight:600;"><i class="fas fa-link"></i> Copy Post Link</button>
+    </div>
+  `;
+  document.body.appendChild(wrap);
+  wrap.querySelector('#share-copy-btn').onclick = () => {
+    if (navigator.clipboard) navigator.clipboard.writeText(shareUrl).catch(() => {});
+    showToast('Post link copied!', 'success');
+    wrap.remove();
+  };
+
+  try {
+    const chats = await apiFetch('/api/chats');
+    const listEl = wrap.querySelector('#share-chat-list');
+    if (!Array.isArray(chats) || !chats.length) {
+      listEl.innerHTML = '<div style="font-size:0.84rem;color:var(--text-secondary);padding:8px 0;">No recent chats yet.</div>';
+      return;
+    }
+    listEl.innerHTML = chats.slice(0, 12).map(c => {
+      const other = (c.participants || []).find(p => String(p._id) !== String(currentUser._id)) || {};
+      if (!other._id) return '';
+      return `
+        <div style="display:flex;align-items:center;justify-content:space-between;padding:9px 8px;border-radius:12px;margin-bottom:4px;background:var(--glass);">
+          <div style="display:flex;align-items:center;gap:10px;min-width:0;">
+            ${getAvatarHtml(other, 36)}
+            <div style="min-width:0;">
+              <div style="font-size:0.9rem;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(other.name || other.username)}</div>
+              <div style="font-size:0.76rem;color:var(--text-secondary);">@${escapeHtml(other.username || '')}</div>
+            </div>
+          </div>
+          <button type="button" class="btn-primary" style="padding:6px 14px;font-size:0.8rem;" onclick="sendPostToChat('${other._id}', '${escapeHtml(authorName)}', '${postId}', this)">Send</button>
+        </div>`;
+    }).join('');
+  } catch {}
+};
+
+window.sendPostToChat = function(toUserId, authorName, postId, btnEl) {
+  const txt = (document.getElementById(`post-content-${postId}`)?.textContent || '').trim().slice(0, 160);
+  const msgText = `📌 Shared post by ${authorName}:${txt ? ' "' + txt + '"' : ''} ${window.location.origin}/?post=${postId}`;
+  if (socket && socket.connected) {
+    socket.emit('private message', { to: toUserId, content: msgText, media: [] });
+    if (btnEl) { btnEl.textContent = 'Sent ✓'; btnEl.disabled = true; }
+    showToast('Post sent to chat!', 'success');
+  } else {
+    showToast('Connecting to chat...', 'warning');
+  }
+};
+
+// Instagram-style Smart Back Button handler (called by Android APK before exiting!)
+window.swargHandleBack = function() {
+  // 1. Close any dynamic overlay modal first
+  const dynIds = ['share-chat-sheet', 'custom-loc-picker-modal', 'about-account-modal', 'google-username-modal', 'owner-loc-modal'];
+  for (const id of dynIds) {
+    const el = document.getElementById(id);
+    if (el) { el.remove(); return 'handled'; }
+  }
+  // 2. Close any open .modal.active (Settings, Privacy, Comments, Followers, Create Post, etc.)
+  const openModals = Array.from(document.querySelectorAll('.modal.active'));
+  if (openModals.length) {
+    openModals[openModals.length - 1].classList.remove('active');
+    return 'handled';
+  }
+  // 3. Close open private/group chat back to Chats list
+  if (typeof activeChat !== 'undefined' && activeChat && typeof closeActiveChat === 'function') {
+    closeActiveChat();
+    return 'handled';
+  }
+  // 4. If on any non-Home tab (Profile, Chats, Search, Notifications), go back to Home Feed
+  if (typeof currentView !== 'undefined' && currentView && currentView !== 'feed' && typeof switchView === 'function') {
+    switchView('feed');
+    return 'handled';
+  }
+  // 5. Already on Home Feed -> tell Android to require Double-Back to exit!
+  return 'home';
+};
