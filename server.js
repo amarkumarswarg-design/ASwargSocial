@@ -364,12 +364,21 @@ function isOwnerUser(user) {
 }
 
 async function generateSSN() {
+  // Unique fictional Swarg country code (+999) — never collides for active users; recycles slots if an account is deleted
+  const existing = await User.find({ ssn: /^\+999 / }).select('ssn').lean();
+  const used = new Set(existing.map(u => u.ssn));
+  for (let n = 1; n <= 9999999; n++) {
+    const padded = String(n).padStart(7, '0');
+    const candidate = `+999 ${padded.slice(0, 3)}-${padded.slice(3)}`;
+    if (!used.has(candidate)) return candidate;
+  }
   const counter = await Counter.findOneAndUpdate(
     { name: 'ssn' },
     { $inc: { seq: 1 } },
     { new: true, upsert: true }
   );
-  return `+1(212)908-${counter.seq.toString().padStart(4, '0')}`;
+  const p = String(counter.seq).padStart(7, '0');
+  return `+999 ${p.slice(0, 3)}-${p.slice(3)}`;
 }
 
 function generateToken(user) {
@@ -418,6 +427,7 @@ async function cascadeDeleteUser(targetUserId) {
       { $pull: { members: userDoc._id, admins: userDoc._id } }
     ),
     Contact.deleteMany({ $or: [{ owner: userDoc._id }, { contact: userDoc._id }] }),
+    Follow.deleteMany({ $or: [{ follower: userDoc._id }, { following: userDoc._id }] }),
     Notification.deleteMany({ $or: [{ user: userDoc._id }, { from: userDoc._id }] }),
     User.findByIdAndDelete(userDoc._id)
   ]);
@@ -905,8 +915,20 @@ app.post('/api/push/fcm-token', authMiddleware, async (req, res) => {
 });
 
 
-// ---- Auto-detect Account Country (Instagram-style "Account based in ...") ----
-const _ipCountryCache = new Map();
+// ---- Auto-detect Account Country, Sub-Region & VPN/Proxy (Instagram/X-style) ----
+const _ipGeoCache = new Map();
+const REGION_BY_CC = {
+  IN:'South Asia', PK:'South Asia', BD:'South Asia', NP:'South Asia', LK:'South Asia', BT:'South Asia', MV:'South Asia', AF:'South Asia',
+  CN:'East Asia', JP:'East Asia', KR:'East Asia', TW:'East Asia', HK:'East Asia', MO:'East Asia', MN:'East Asia',
+  SG:'Southeast Asia', MY:'Southeast Asia', ID:'Southeast Asia', TH:'Southeast Asia', VN:'Southeast Asia', PH:'Southeast Asia', MM:'Southeast Asia', KH:'Southeast Asia', LA:'Southeast Asia', BN:'Southeast Asia',
+  AE:'Middle East', SA:'Middle East', QA:'Middle East', KW:'Middle East', OM:'Middle East', BH:'Middle East', IL:'Middle East', JO:'Middle East', LB:'Middle East', IQ:'Middle East', IR:'Middle East', TR:'Middle East',
+  US:'North America', CA:'North America', MX:'North America',
+  BR:'South America', AR:'South America', CL:'South America', CO:'South America', PE:'South America', VE:'South America',
+  AU:'Oceania', NZ:'Oceania',
+  GB:'Europe', DE:'Europe', FR:'Europe', IT:'Europe', ES:'Europe', NL:'Europe', SE:'Europe', NO:'Europe', CH:'Europe', PL:'Europe', PT:'Europe', IE:'Europe', BE:'Europe', AT:'Europe', DK:'Europe', FI:'Europe', RU:'Europe', UA:'Europe',
+  NG:'Africa', ZA:'Africa', EG:'Africa', KE:'Africa', GH:'Africa', MA:'Africa', ET:'Africa'
+};
+
 function countryCodeToName(code) {
   try {
     const c = String(code || '').trim().toUpperCase();
@@ -915,31 +937,99 @@ function countryCodeToName(code) {
     return dn.of(c) || '';
   } catch { return ''; }
 }
-async function detectRequestCountry(req) {
+
+function mapRegion(cc, fallbackContinent) {
+  const c = String(cc || '').trim().toUpperCase();
+  if (REGION_BY_CC[c]) return REGION_BY_CC[c];
+  return String(fallbackContinent || '').trim();
+}
+
+async function detectRequestGeo(req) {
+  const empty = { country: '', region: '', vpn: false };
   try {
-    const hdrCode = req.headers['cf-ipcountry'] || req.headers['x-vercel-ip-country'] || req.headers['x-country-code'] || '';
-    const fromHdr = countryCodeToName(hdrCode);
-    if (fromHdr) return fromHdr;
-
     const fwd = String(req.headers['x-forwarded-for'] || req.socket?.remoteAddress || '').split(',')[0].trim().replace(/^::ffff:/, '');
-    if (!fwd || fwd === '127.0.0.1' || fwd === '::1' || fwd.startsWith('10.') || fwd.startsWith('192.168.')) return '';
-    if (_ipCountryCache.has(fwd)) return _ipCountryCache.get(fwd);
+    const hdrCode = String(req.headers['cf-ipcountry'] || req.headers['x-vercel-ip-country'] || req.headers['x-country-code'] || '').trim().toUpperCase();
 
-    const ctrl = new AbortController();
-    const t = setTimeout(() => ctrl.abort(), 3000);
-    const r = await fetch(`https://ipwho.is/${encodeURIComponent(fwd)}`, { signal: ctrl.signal });
-    clearTimeout(t);
-    if (r.ok) {
-      const j = await r.json();
-      const country = (j && j.success !== false && j.country) ? String(j.country).trim() : '';
-      if (country) {
-        if (_ipCountryCache.size > 500) _ipCountryCache.clear();
-        _ipCountryCache.set(fwd, country);
-        return country;
-      }
+    if (fwd && fwd !== '127.0.0.1' && fwd !== '::1' && !fwd.startsWith('10.') && !fwd.startsWith('192.168.')) {
+      if (_ipGeoCache.has(fwd)) return _ipGeoCache.get(fwd);
+
+      // 1. Primary: ip-api.com (accurate country + continent + proxy/hosting VPN flags)
+      try {
+        const ctrl = new AbortController();
+        const t = setTimeout(() => ctrl.abort(), 3000);
+        const r = await fetch(`http://ip-api.com/json/${encodeURIComponent(fwd)}?fields=status,country,countryCode,continent,proxy,hosting`, { signal: ctrl.signal });
+        clearTimeout(t);
+        if (r.ok) {
+          const j = await r.json();
+          if (j && j.status === 'success' && j.country) {
+            const out = {
+              country: String(j.country).trim(),
+              region: mapRegion(j.countryCode, j.continent),
+              vpn: Boolean(j.proxy || j.hosting)
+            };
+            if (_ipGeoCache.size > 500) _ipGeoCache.clear();
+            _ipGeoCache.set(fwd, out);
+            return out;
+          }
+        }
+      } catch {}
+
+      // 2. Fallback: ipwho.is
+      try {
+        const ctrl = new AbortController();
+        const t = setTimeout(() => ctrl.abort(), 3000);
+        const r = await fetch(`https://ipwho.is/${encodeURIComponent(fwd)}`, { signal: ctrl.signal });
+        clearTimeout(t);
+        if (r.ok) {
+          const j = await r.json();
+          if (j && j.success !== false && j.country) {
+            const out = {
+              country: String(j.country).trim(),
+              region: mapRegion(j.country_code, j.continent),
+              vpn: Boolean(j.security?.vpn || j.security?.proxy || j.security?.tor)
+            };
+            if (_ipGeoCache.size > 500) _ipGeoCache.clear();
+            _ipGeoCache.set(fwd, out);
+            return out;
+          }
+        }
+      } catch {}
     }
+
+    const fromHdr = countryCodeToName(hdrCode);
+    if (fromHdr) return { country: fromHdr, region: mapRegion(hdrCode, ''), vpn: false };
   } catch {}
-  return '';
+  return empty;
+}
+
+async function detectRequestCountry(req) {
+  const g = await detectRequestGeo(req);
+  return g.country;
+}
+
+async function verifyGoogleCredential(googleIdToken, fbIdToken) {
+  if (googleIdToken) {
+    const tRes = await fetch(`https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(googleIdToken)}`);
+    if (!tRes.ok) throw new Error('Invalid Google sign-in token. Please try again.');
+    const info = await tRes.json();
+    if (info.aud !== SWARG_GOOGLE_WEB_CLIENT_ID) throw new Error('Google token audience mismatch.');
+    return {
+      googleUid: String(info.sub || '').trim(),
+      email: String(info.email || '').trim().toLowerCase(),
+      displayName: String(info.name || '').trim(),
+      photoUrl: String(info.picture || '').trim()
+    };
+  }
+  if (!firebaseReady || !firebaseAdmin) {
+    throw new Error('Google Sign-In is being configured on server.');
+  }
+  const decoded = await firebaseAdmin.auth().verifyIdToken(fbIdToken);
+  return {
+    googleUid: String(decoded.uid || '').trim(),
+    email: String(decoded.email || '').trim().toLowerCase(),
+    displayName: String(decoded.name || '').trim(),
+    photoUrl: String(decoded.picture || '').trim()
+  };
 }
 
 // ---- Continue with Google (Native Google ID Token + Firebase ID Token + Username Picker) ----
@@ -982,7 +1072,8 @@ app.post('/api/auth/google', async (req, res) => {
     }
     if (!googleUid) return res.status(401).json({ error: 'Invalid Google account data.' });
 
-    const detectedCountry = await detectRequestCountry(req);
+    const detectedGeo = await detectRequestGeo(req);
+    const detectedCountry = detectedGeo.country;
     let user = await User.findOne({ $or: [{ googleUid }, ...(email ? [{ email }] : [])] });
 
     if (!user) {
@@ -1027,6 +1118,8 @@ app.post('/api/auth/google', async (req, res) => {
         googleUid,
         profilePic: photoUrl,
         accountCountry: detectedCountry || '',
+        accountRegion: detectedGeo.region || '',
+        accountVpn: Boolean(detectedGeo.vpn),
         verified: false,
         ownerBadge: false,
         bio: '', work: '', education: '', location: '', relationship: '',
@@ -1039,6 +1132,8 @@ app.post('/api/auth/google', async (req, res) => {
       if (email && !user.email) { user.email = email; dirty = true; }
       if (!user.profilePic && photoUrl) { user.profilePic = photoUrl; dirty = true; }
       if (!user.accountCountry && detectedCountry) { user.accountCountry = detectedCountry; dirty = true; }
+      if (!user.accountRegion && detectedGeo.region) { user.accountRegion = detectedGeo.region; dirty = true; }
+      if (!isOwnerUser(user) && detectedGeo.vpn && !user.accountVpn) { user.accountVpn = true; dirty = true; }
       if (dirty) await user.save();
     }
 
@@ -1049,6 +1144,63 @@ app.post('/api/auth/google', async (req, res) => {
   } catch (err) {
     console.error('Google auth error:', err.message);
     res.status(401).json({ error: 'Google sign-in failed. Please try again.' });
+  }
+});
+
+// ---- Link Google Account for Existing Logged-in Users ----
+app.post('/api/auth/google/link', authMiddleware, async (req, res) => {
+  try {
+    const googleIdToken = String(req.body?.googleIdToken || '').trim();
+    const fbIdToken = String(req.body?.idToken || '').trim();
+    if (!googleIdToken && !fbIdToken) {
+      return res.status(400).json({ error: 'Missing Google token' });
+    }
+    const g = await verifyGoogleCredential(googleIdToken, fbIdToken);
+    if (!g.googleUid) return res.status(401).json({ error: 'Invalid Google account data.' });
+
+    const conflict = await User.findOne({
+      _id: { $ne: req.user._id },
+      $or: [{ googleUid: g.googleUid }, ...(g.email ? [{ email: g.email }] : [])]
+    }).lean();
+    if (conflict) {
+      return res.status(400).json({ error: 'This Google account is already linked to another Swarg Social account.' });
+    }
+
+    const user = await User.findById(req.user._id);
+    if (!user) return res.status(404).json({ error: 'User not found' });
+    user.googleUid = g.googleUid;
+    if (g.email) user.email = g.email;
+    await user.save();
+
+    const safeUser = user.toObject();
+    delete safeUser.password;
+    res.json({ success: true, user: safeUser });
+  } catch (err) {
+    res.status(400).json({ error: err.message || 'Could not link Google account' });
+  }
+});
+
+// ---- Location Privacy Preference (Country vs Region) + Owner-only Custom Override ----
+app.put('/api/users/me/location-pref', authMiddleware, async (req, res) => {
+  try {
+    const user = await User.findById(req.user._id);
+    if (!user) return res.status(404).json({ error: 'User not found' });
+
+    if (req.body?.locationDisplayMode === 'country' || req.body?.locationDisplayMode === 'region') {
+      user.locationDisplayMode = req.body.locationDisplayMode;
+    }
+
+    if (isOwnerUser(user) && typeof req.body?.customLocationOverride === 'string') {
+      user.customLocationOverride = req.body.customLocationOverride.trim().slice(0, 60);
+      user.accountVpn = false;
+    }
+
+    await user.save();
+    const safeUser = user.toObject();
+    delete safeUser.password;
+    res.json({ success: true, user: safeUser });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
   }
 });
 
@@ -1065,7 +1217,8 @@ app.post('/api/auth/register', async (req, res) => {
     }
 
     const ssn = await generateSSN();
-    const regCountry = await detectRequestCountry(req);
+    const regGeo = await detectRequestGeo(req);
+    const regCountry = regGeo.country;
     let profilePicUrl = '', profilePicPublicId = '';
 
     if (profilePic?.startsWith('data:image')) {
@@ -1087,6 +1240,8 @@ app.post('/api/auth/register', async (req, res) => {
       password,
       ssn,
       accountCountry: regCountry || '',
+      accountRegion: regGeo.region || '',
+      accountVpn: Boolean(regGeo.vpn),
       profilePic: profilePicUrl,
       profilePicPublicId,
       verified: false,
@@ -1205,7 +1360,16 @@ app.post('/api/auth/ai-test', async (req, res) => {
 });
 
 app.get('/api/auth/me', authMiddleware, async (req, res) => {
-  if (!req.user.accountCountry) { detectRequestCountry(req).then(c => { if (c) User.updateOne({ _id: req.user._id }, { $set: { accountCountry: c } }).catch(() => {}); }).catch(() => {}); }
+  if (!req.user.accountCountry || !req.user.accountRegion) {
+    detectRequestGeo(req).then(g => {
+      if (!g.country) return;
+      const upd = {};
+      if (!req.user.accountCountry) upd.accountCountry = g.country;
+      if (!req.user.accountRegion && g.region) upd.accountRegion = g.region;
+      if (!isOwnerUser(req.user) && g.vpn) upd.accountVpn = true;
+      if (Object.keys(upd).length) User.updateOne({ _id: req.user._id }, { $set: upd }).catch(() => {});
+    }).catch(() => {});
+  }
   try {
     const rawExtra = await User.collection.findOne(
       { _id: req.user._id },
@@ -1504,6 +1668,37 @@ app.get('/api/users/:identifier', authMiddleware, async (req, res) => {
     if (needsSave) await user.save();
 
     const userObj = user.toObject();
+    const isSelfView = String(user._id) === String(req.user._id);
+    const viewerCanSeeAbout = !Boolean(rawExtra?.isPrivate) || isSelfView || Boolean(isFollowing) || isOwnerUser(req.user);
+    const ownerTarget = isOwnerUser(user);
+    const hasOwnerOverride = ownerTarget && Boolean(userObj.customLocationOverride);
+    let displayLocation = '';
+    if (viewerCanSeeAbout) {
+      if (hasOwnerOverride) {
+        displayLocation = userObj.customLocationOverride;
+      } else if (userObj.locationDisplayMode === 'region') {
+        displayLocation = userObj.accountRegion || userObj.accountCountry || '';
+      } else {
+        displayLocation = userObj.accountCountry || '';
+      }
+    }
+    userObj.aboutAccount = {
+      visible: viewerCanSeeAbout,
+      joinedAt: userObj.createdAt || null,
+      location: displayLocation,
+      locationMode: userObj.locationDisplayMode || 'country',
+      vpnWarning: viewerCanSeeAbout && !ownerTarget && Boolean(userObj.accountVpn),
+      googleVerified: Boolean(userObj.googleUid)
+    };
+    // Never leak owner's real country or internal googleUid to other users
+    if (!isSelfView) {
+      delete userObj.accountCountry;
+      delete userObj.accountRegion;
+      delete userObj.accountVpn;
+      delete userObj.customLocationOverride;
+      delete userObj.googleUid;
+      delete userObj.email;
+    }
     if (!dpAllowed) userObj.profilePic = '';
     res.json({
       ...userObj,

@@ -2395,12 +2395,28 @@ async function loadProfile(identifier) {
       ? `style="background-image:url('${escapeHtml(user.coverBanner)}')"`
       : '';
 
-    const joinedDateObj = user.createdAt
-      ? new Date(user.createdAt)
-      : (user._id && String(user._id).length >= 8 ? new Date(parseInt(String(user._id).slice(0, 8), 16) * 1000) : null);
-    const joinedText = (joinedDateObj && !isNaN(joinedDateObj.getTime()))
-      ? `Joined ${joinedDateObj.toLocaleDateString('en-US', { month: 'long', year: 'numeric' })}`
-      : '';
+    const aboutData = user.aboutAccount || {
+      visible: !isLockedForMe,
+      joinedAt: user.createdAt || null,
+      location: user.accountCountry || '',
+      vpnWarning: false,
+      googleVerified: Boolean(user.googleUid)
+    };
+    window._lastProfileAbout = {
+      name: user.name || user.username,
+      username: user.username,
+      id: user._id,
+      ...aboutData
+    };
+    const aboutButtonRow = aboutData.visible ? `
+      <div class="detail-item" style="cursor:pointer;justify-content:space-between;padding:8px 12px;border-radius:10px;background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.08);margin-top:4px;" onclick="openAboutAccountModal()">
+        <span style="display:flex;align-items:center;gap:8px;font-size:0.86rem;color:var(--text-secondary);">
+          <i class="fas fa-info-circle" style="color:var(--accent-primary);"></i>
+          <span>About this account</span>
+          ${aboutData.googleVerified ? '<span style="display:inline-flex;align-items:center;gap:4px;font-size:0.74rem;padding:2px 7px;border-radius:999px;background:rgba(34,197,94,0.16);color:#4ade80;font-weight:600;"><i class="fas fa-check-circle"></i> Google</span>' : ''}
+        </span>
+        <i class="fas fa-chevron-right" style="font-size:0.75rem;color:var(--text-secondary);"></i>
+      </div>` : '';
 
     const detailRows = [
       user.bio ? `<div class="detail-item"><i class="fas fa-quote-left"></i><span>${escapeHtml(user.bio)}</span></div>` : '',
@@ -2408,8 +2424,7 @@ async function loadProfile(identifier) {
       user.education ? `<div class="detail-item"><i class="fas fa-graduation-cap"></i><span>${escapeHtml(user.education)}</span></div>` : '',
       user.location ? `<div class="detail-item"><i class="fas fa-map-marker-alt"></i><span>${escapeHtml(user.location)}</span></div>` : '',
       user.relationship ? `<div class="detail-item"><i class="fas fa-heart"></i><span>${escapeHtml(user.relationship)}</span></div>` : '',
-      joinedText ? `<div class="detail-item"><i class="fas fa-calendar-alt" style="color:var(--accent-primary);"></i><span>${escapeHtml(joinedText)}</span></div>` : '',
-      user.accountCountry ? `<div class="detail-item"><i class="fas fa-globe-asia" style="color:#4ade80;"></i><span>Account based in <strong>${escapeHtml(user.accountCountry)}</strong></span></div>` : ''
+      aboutButtonRow
     ].filter(Boolean).join('');
 
     const ownerQuickBar = isOwner() && !isOwn ? `
@@ -3885,7 +3900,7 @@ window.onNativeGoogleToken = async function(googleIdToken) {
     window.onNativeGoogleError('No token received');
     return;
   }
-  await finishGoogleTokenLogin({ googleIdToken });
+  if (window._swargGoogleLinkMode) { await completeGoogleLinkRequest({ googleIdToken }); } else { await finishGoogleTokenLogin({ googleIdToken }); }
 };
 
 window.onNativeGoogleError = function(msg) {
@@ -3903,7 +3918,7 @@ function ensureWebGoogleOneTap() {
     client_id: SWARG_GOOGLE_WEB_CLIENT_ID,
     callback: async (response) => {
       if (response && response.credential) {
-        await finishGoogleTokenLogin({ googleIdToken: response.credential });
+        if (window._swargGoogleLinkMode) { await completeGoogleLinkRequest({ googleIdToken: response.credential }); } else { await finishGoogleTokenLogin({ googleIdToken: response.credential }); }
       }
     },
     use_fedcm_for_prompt: true
@@ -4053,3 +4068,212 @@ window.swargSoftRefresh = async function() {
   } catch {}
   return true;
 };
+
+
+// ---- About This Account Modal + Settings Google Link + Location Privacy + Owner Override ----
+function openAboutAccountModal() {
+  const info = window._lastProfileAbout;
+  if (!info) return;
+  let existing = document.getElementById('about-account-modal');
+  if (existing) existing.remove();
+
+  const dObj = info.joinedAt
+    ? new Date(info.joinedAt)
+    : (info.id && String(info.id).length >= 8 ? new Date(parseInt(String(info.id).slice(0, 8), 16) * 1000) : null);
+  const joinedStr = (dObj && !isNaN(dObj.getTime()))
+    ? dObj.toLocaleDateString('en-US', { month: 'long', year: 'numeric' })
+    : 'Recently';
+
+  const locHtml = info.location
+    ? `<div style="display:flex;align-items:flex-start;gap:12px;padding:12px 0;border-bottom:1px solid rgba(255,255,255,0.08);">
+         <i class="fas fa-globe-asia" style="color:#60a5fa;font-size:1.1rem;margin-top:3px;"></i>
+         <div>
+           <div style="font-size:0.78rem;color:var(--text-secondary,#9ca3af);">Account based in</div>
+           <div style="font-size:0.96rem;font-weight:600;color:#fff;">${escapeHtml(info.location)}</div>
+           ${info.vpnWarning ? '<div style="font-size:0.76rem;color:#fbbf24;margin-top:3px;"><i class="fas fa-exclamation-triangle"></i> May be connected via a VPN or proxy</div>' : ''}
+         </div>
+       </div>`
+    : '';
+
+  const gHtml = `
+    <div style="display:flex;align-items:center;gap:12px;padding:12px 0;">
+      <i class="fas fa-shield-alt" style="color:${info.googleVerified ? '#4ade80' : '#6b7280'};font-size:1.1rem;"></i>
+      <div>
+        <div style="font-size:0.78rem;color:var(--text-secondary,#9ca3af);">Google Account</div>
+        <div style="font-size:0.94rem;font-weight:600;color:${info.googleVerified ? '#4ade80' : '#9ca3af'};">
+          ${info.googleVerified ? '<i class="fas fa-check-circle"></i> Verified with Google' : 'Not linked'}
+        </div>
+      </div>
+    </div>`;
+
+  const wrap = document.createElement('div');
+  wrap.id = 'about-account-modal';
+  wrap.style.cssText = 'position:fixed;inset:0;z-index:9999;background:rgba(5,8,20,0.8);backdrop-filter:blur(8px);display:flex;align-items:center;justify-content:center;padding:18px;';
+  wrap.onclick = (e) => { if (e.target === wrap) wrap.remove(); };
+  wrap.innerHTML = `
+    <div style="width:100%;max-width:370px;background:var(--bg-card,#111827);border:1px solid rgba(255,255,255,0.14);border-radius:18px;padding:20px;box-shadow:0 20px 50px rgba(0,0,0,0.5);">
+      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:10px;">
+        <h3 style="margin:0;font-size:1.08rem;color:#fff;">About this account</h3>
+        <button type="button" onclick="document.getElementById('about-account-modal').remove()" style="background:none;border:none;color:#9ca3af;font-size:1.2rem;cursor:pointer;">&times;</button>
+      </div>
+      <div style="font-size:0.84rem;color:var(--text-secondary,#9ca3af);margin-bottom:10px;">@${escapeHtml(info.username || '')}</div>
+      <div style="display:flex;align-items:center;gap:12px;padding:12px 0;border-bottom:1px solid rgba(255,255,255,0.08);">
+        <i class="fas fa-calendar-alt" style="color:var(--accent-primary,#818cf8);font-size:1.1rem;"></i>
+        <div>
+          <div style="font-size:0.78rem;color:var(--text-secondary,#9ca3af);">Date joined</div>
+          <div style="font-size:0.96rem;font-weight:600;color:#fff;">${escapeHtml(joinedStr)}</div>
+        </div>
+      </div>
+      ${locHtml}
+      ${gHtml}
+    </div>
+  `;
+  document.body.appendChild(wrap);
+}
+
+function refreshSettingsExtraUI() {
+  if (!currentUser) return;
+  const gLabel = document.getElementById('settings-google-link-label');
+  if (gLabel) {
+    if (currentUser.googleUid) {
+      gLabel.innerHTML = `Google Verified <span style="color:#4ade80;font-size:0.8rem;">✓ (${escapeHtml(currentUser.email || 'Linked')})</span>`;
+    } else {
+      gLabel.textContent = 'Link Google Account';
+    }
+  }
+  const locLabel = document.getElementById('settings-location-mode-label');
+  if (locLabel) {
+    locLabel.textContent = (currentUser.locationDisplayMode === 'region') ? 'Region Only' : 'Exact Country';
+  }
+  const ownerLocItem = document.getElementById('settings-owner-location-item');
+  if (ownerLocItem) {
+    ownerLocItem.classList.toggle('hidden', !isOwner());
+  }
+}
+
+setInterval(refreshSettingsExtraUI, 2500);
+
+window._swargGoogleLinkMode = false;
+
+async function completeGoogleLinkRequest(payload) {
+  window._swargGoogleLinkMode = false;
+  try {
+    const data = await apiFetch('/api/auth/google/link', {
+      method: 'POST',
+      body: JSON.stringify(payload)
+    });
+    if (data && data.user) {
+      currentUser = { ...currentUser, ...data.user };
+      localStorage.setItem('swarg_user', JSON.stringify(currentUser));
+      refreshSettingsExtraUI();
+      showToast('Google Account linked & verified! ✓', 'success');
+    }
+  } catch (err) {
+    showToast(err?.message || 'Could not link Google account', 'error');
+  }
+}
+
+async function linkGoogleAccountFromSettings() {
+  if (currentUser?.googleUid) {
+    return showToast(`Already verified with ${currentUser.email || 'Google'} ✓`, 'info');
+  }
+  window._swargGoogleLinkMode = true;
+  if (window.SwargNative && typeof window.SwargNative.signInWithGoogle === 'function') {
+    window.SwargNative.signInWithGoogle();
+    return;
+  }
+  if (ensureWebGoogleOneTap()) {
+    window.google.accounts.id.prompt((n) => {
+      if (n.isNotDisplayed() || n.isSkippedMoment()) {
+        fallbackPopupLinkGoogle();
+      }
+    });
+    return;
+  }
+  await fallbackPopupLinkGoogle();
+}
+
+async function fallbackPopupLinkGoogle() {
+  const auth = getSwargFirebaseAuth();
+  if (!auth) { window._swargGoogleLinkMode = false; return showToast('Google Sign-In is still loading.', 'warning'); }
+  try {
+    const provider = new window.firebase.auth.GoogleAuthProvider();
+    provider.setCustomParameters({ prompt: 'select_account' });
+    const res = await auth.signInWithPopup(provider);
+    const idToken = await res.user.getIdToken();
+    await completeGoogleLinkRequest({ idToken });
+  } catch (err) {
+    window._swargGoogleLinkMode = false;
+    if (err?.code !== 'auth/popup-closed-by-user') showToast(err?.message || 'Google link cancelled', 'error');
+  }
+}
+
+async function toggleLocationDisplayMode() {
+  if (!currentUser) return;
+  const next = (currentUser.locationDisplayMode === 'region') ? 'country' : 'region';
+  try {
+    const data = await apiFetch('/api/users/me/location-pref', {
+      method: 'PUT',
+      body: JSON.stringify({ locationDisplayMode: next })
+    });
+    if (data?.user) {
+      currentUser = { ...currentUser, ...data.user };
+      localStorage.setItem('swarg_user', JSON.stringify(currentUser));
+      refreshSettingsExtraUI();
+      showToast(next === 'region' ? 'Profile will show Region only (e.g. South Asia)' : 'Profile will show Exact Country', 'success');
+    }
+  } catch (err) {
+    showToast(err?.message || 'Update failed', 'error');
+  }
+}
+
+function openOwnerLocationModal() {
+  if (!isOwner()) return;
+  document.getElementById('settings-modal')?.classList.remove('active');
+  let existing = document.getElementById('owner-loc-modal');
+  if (existing) existing.remove();
+  const presets = [
+    '', 'India', 'United States', 'United Kingdom', 'Japan', 'Switzerland', 'United Arab Emirates',
+    'Singapore', 'Canada', 'Germany', 'France', 'Australia',
+    'South Asia', 'North America', 'Europe', 'East Asia', 'Middle East', 'Global'
+  ];
+  const cur = currentUser?.customLocationOverride || '';
+  const opts = presets.map(p => `<option value="${escapeHtml(p)}" ${cur === p ? 'selected' : ''}>${p ? escapeHtml(p) : 'Auto (Detect Real Country)'}</option>`).join('');
+
+  const wrap = document.createElement('div');
+  wrap.id = 'owner-loc-modal';
+  wrap.style.cssText = 'position:fixed;inset:0;z-index:9999;background:rgba(5,8,20,0.82);backdrop-filter:blur(8px);display:flex;align-items:center;justify-content:center;padding:18px;';
+  wrap.innerHTML = `
+    <div style="width:100%;max-width:380px;background:var(--bg-card,#111827);border:1px solid rgba(250,204,21,0.35);border-radius:18px;padding:22px;">
+      <h3 style="margin:0 0 6px;font-size:1.1rem;color:#facc15;"><i class="fas fa-crown"></i> Owner Location Control</h3>
+      <p style="margin:0 0 14px;font-size:0.82rem;color:#9ca3af;">Choose any country or continent to display on @amar (zero VPN warning).</p>
+      <select id="owner-loc-select" style="width:100%;padding:11px;border-radius:10px;border:1px solid rgba(255,255,255,0.16);background:#1f2937;color:#fff;margin-bottom:10px;font-size:0.92rem;">${opts}</select>
+      <input id="owner-loc-custom" type="text" placeholder="Or type any custom country/continent..." value="${escapeHtml(cur)}" maxlength="60" style="width:100%;padding:11px;border-radius:10px;border:1px solid rgba(255,255,255,0.16);background:rgba(255,255,255,0.06);color:#fff;margin-bottom:14px;font-size:0.92rem;box-sizing:border-box;">
+      <div style="display:flex;gap:10px;">
+        <button type="button" onclick="document.getElementById('owner-loc-modal').remove()" style="flex:1;padding:10px;border-radius:10px;border:1px solid rgba(255,255,255,0.16);background:transparent;color:#d1d5db;cursor:pointer;">Cancel</button>
+        <button type="button" id="owner-loc-save" style="flex:2;padding:10px;border-radius:10px;border:none;background:linear-gradient(135deg,#eab308,#f59e0b);color:#111827;font-weight:700;cursor:pointer;">Save Display Location</button>
+      </div>
+    </div>
+  `;
+  document.body.appendChild(wrap);
+  const sel = wrap.querySelector('#owner-loc-select');
+  const inp = wrap.querySelector('#owner-loc-custom');
+  sel.onchange = () => { inp.value = sel.value; };
+  wrap.querySelector('#owner-loc-save').onclick = async () => {
+    try {
+      const val = String(inp.value || '').trim();
+      const data = await apiFetch('/api/users/me/location-pref', {
+        method: 'PUT',
+        body: JSON.stringify({ customLocationOverride: val })
+      });
+      if (data?.user) {
+        currentUser = { ...currentUser, ...data.user };
+        localStorage.setItem('swarg_user', JSON.stringify(currentUser));
+        showToast(val ? `Now displaying: ${val} (Owner Stealth)` : 'Reset to Auto country', 'success');
+      }
+      wrap.remove();
+    } catch (err) {
+      showToast(err?.message || 'Save failed', 'error');
+    }
+  };
+}
