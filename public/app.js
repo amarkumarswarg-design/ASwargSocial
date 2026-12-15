@@ -3010,7 +3010,7 @@ async function loadChatsList() {
       const isOnline = onlineUserIds.has(String(u._id));
       const lastText = c.lastMessage?.content || (c.lastMessage?.media?.length ? '📷 Photo' : 'Start chatting');
       return `
-        <div class="chat-item" onclick='openPrivateChat(${escapeHtml(JSON.stringify(u))}, "${c._id}")'>
+        <div class="chat-item" data-chat-id="${c._id}" data-chat-name="${escapeHtml(u.name || 'Chat')}" onclick='if(window._swargLPTriggered){window._swargLPTriggered=false;return;} openPrivateChat(${escapeHtml(JSON.stringify(u))}, "${c._id}")'>
           <div style="position:relative;">
             ${u.isDeletedAccount ? '<div class="deleted-avatar-circle" style="width:48px;height:48px;font-size:1.1rem;"><i class="fas fa-user-slash"></i></div>' : getAvatarHtml(u, 48)}
             ${(!u.isDeletedAccount && isOnline) ? '<span style="position:absolute;bottom:2px;right:2px;width:11px;height:11px;border-radius:50%;background:#10b981;border:2px solid var(--bg);"></span>' : ''}
@@ -3021,10 +3021,7 @@ async function loadChatsList() {
           </div>
           <div style="display:flex;flex-direction:column;align-items:flex-end;gap:4px;">
             <div class="chat-time">${timeAgo(c.updatedAt)}</div>
-            <div style="display:flex;align-items:center;gap:6px;">
-              ${c.unreadCount > 0 ? `<div class="unread-badge">${c.unreadCount}</div>` : ''}
-              <button type="button" class="chat-row-del-btn" title="Delete Chat" onclick="event.stopPropagation(); deleteChatById('${c._id}')"><i class="fas fa-trash-alt"></i></button>
-            </div>
+            ${c.unreadCount > 0 ? `<div class="unread-badge">${c.unreadCount}</div>` : ''}
           </div>
         </div>
       `;
@@ -3201,7 +3198,7 @@ async function openPrivateChat(user, chatId = null) {
     subtitleColor: isOnline ? '#10b981' : 'var(--text-secondary)',
     rightBtnHtml: isDeletedAcc ? `
       <div style="margin-left:auto;display:flex;align-items:center;gap:2px;">
-        <button type="button" class="btn-icon delete-chat-hdr-btn" onclick="confirmDeleteActiveChat()" title="Delete Chat"><i class="fas fa-trash-alt" style="color:#f87171;"></i></button>
+        <button type="button" class="btn-icon delete-chat-hdr-btn" onclick="openChatActionSheet(activeChat?.chatId, activeChat?.user?.name || 'Chat')" title="More Options"><i class="fas fa-ellipsis-v"></i></button>
       </div>
     ` : `
       <div style="margin-left:auto;display:flex;align-items:center;gap:2px;">
@@ -3210,7 +3207,7 @@ async function openPrivateChat(user, chatId = null) {
         <button type="button" class="btn-icon" id="chat-mute-btn" onclick="toggleChatMute()" title="Mute Notifications"><i class="fas fa-bell"></i></button>
         <button type="button" class="btn-icon" id="chat-disappear-btn" onclick="toggleChatDisappearing()" title="24h Disappearing Messages"><i class="fas fa-clock"></i></button>
         <button type="button" class="btn-icon" onclick="cycleChatWallpaper()" title="Chat Wallpaper"><i class="fas fa-image"></i></button>
-        <button type="button" class="btn-icon delete-chat-hdr-btn" onclick="confirmDeleteActiveChat()" title="Delete Chat"><i class="fas fa-trash-alt" style="color:#f87171;"></i></button>
+        <button type="button" class="btn-icon delete-chat-hdr-btn" onclick="openChatActionSheet(activeChat?.chatId, activeChat?.user?.name || 'Chat')" title="More Options"><i class="fas fa-ellipsis-v"></i></button>
       </div>
     `
   });
@@ -3494,7 +3491,11 @@ function appendMessageToChat(m, scroll = true) {
 
   const div = document.createElement('div');
   div.className = `message ${isOwn ? 'own' : ''}`;
-  if (m._id) div.dataset.id = m._id;
+  if (m._id) {
+    div.dataset.id = m._id;
+    div.dataset.canDeleteAll = (canDelete && !m.deletedForEveryone) ? '1' : '0';
+    div.dataset.deletedAll = m.deletedForEveryone ? '1' : '0';
+  }
   if (m._pending) div.dataset.pending = 'true';
 
   div.innerHTML = `
@@ -3503,11 +3504,9 @@ function appendMessageToChat(m, scroll = true) {
       ? '<div class="msg-deleted-placeholder"><i class="fas fa-ban"></i> This message was deleted</div>'
       : `${m.content ? `<div class="msg-text">${escapeHtml(m.content)}</div>` : ''}${mediaHtml}`
     }
-    <div style="display:flex;align-items:center;justify-content:flex-end;gap:6px;margin-top:4px;">
+    <div style="display:flex;align-items:center;justify-content:flex-end;gap:5px;margin-top:4px;">
       <span class="message-time">${formatClock(m.createdAt || Date.now())}</span>
       ${isOwn && !m.deletedForEveryone ? `<span class="message-status" style="${isRead ? 'color:#38bdf8;' : ''}">${isRead ? '✓✓' : '✓'}</span>` : ''}
-      ${m._id && !m.deletedForEveryone ? `<button type="button" style="background:none;border:none;color:inherit;opacity:0.7;cursor:pointer;font-size:0.74rem;" onclick="reactMessagePrompt('${m._id}')">😊</button>` : ''}
-      ${m._id ? `<button type="button" style="background:none;border:none;color:inherit;opacity:0.7;cursor:pointer;font-size:0.72rem;" onclick="openDeleteMessageSheet('${m._id}', ${canDelete && !m.deletedForEveryone})"><i class="fas fa-trash"></i></button>` : ''}
     </div>
     <div class="msg-reactions" id="msg-react-${m._id || ''}">${renderMessageReactionsHtml(m.reactions || [])}</div>
   `;
@@ -5036,3 +5035,132 @@ window.confirmDeleteActiveChat = function() {
     closeActiveChat();
   }
 };
+
+
+// ========== SWARG v8.2: SHOWCONFIRM FIX + WHATSAPP/INSTAGRAM LONG-PRESS MENUS ==========
+window.showConfirm = function(title, message) {
+  if (typeof showPopup === 'function') return showPopup(title, message, true);
+  return Promise.resolve(window.confirm(message || title));
+};
+
+window.reactMessageWithEmoji = async function(messageId, emoji) {
+  document.getElementById('msg-action-sheet')?.remove();
+  try {
+    const res = await apiFetch(`/api/messages/${messageId}/react`, {
+      method: 'POST',
+      body: JSON.stringify({ emoji })
+    });
+    updateMessageReactionsDom(messageId, res.reactions || []);
+  } catch (err) {
+    showToast(err.message || 'Could not react', 'error');
+  }
+};
+
+window.openMessageActionSheet = function(msgEl) {
+  if (!msgEl || !msgEl.dataset.id) return;
+  const messageId = msgEl.dataset.id;
+  const canDeleteAll = msgEl.dataset.canDeleteAll === '1';
+  const isDeletedAll = msgEl.dataset.deletedAll === '1';
+  const textContent = (msgEl.querySelector('.msg-text')?.textContent || '').trim();
+
+  document.getElementById('msg-action-sheet')?.remove();
+  if (navigator.vibrate) try { navigator.vibrate(18); } catch {}
+
+  const emojis = ['❤️', '😂', '😮', '😢', '🔥', '👍'];
+  const wrap = document.createElement('div');
+  wrap.id = 'msg-action-sheet';
+  wrap.style.cssText = 'position:fixed;inset:0;z-index:99999;background:rgba(0,0,0,0.68);backdrop-filter:blur(6px);display:flex;align-items:flex-end;justify-content:center;';
+  wrap.onclick = (e) => { if (e.target === wrap) wrap.remove(); };
+  wrap.innerHTML = `
+    <div class="share-sheet-box" style="padding:18px 16px 26px;">
+      ${!isDeletedAll ? `
+        <div class="wa-react-bar">
+          ${emojis.map(em => `<button type="button" class="wa-react-btn" onclick="reactMessageWithEmoji('${messageId}', '${em}')">${em}</button>`).join('')}
+        </div>
+      ` : ''}
+      <div style="display:flex;flex-direction:column;gap:8px;">
+        ${textContent && !isDeletedAll ? `<button type="button" id="wa-copy-msg-btn" class="btn-secondary" style="width:100%;padding:12px;border-radius:12px;font-weight:600;text-align:left;"><i class="fas fa-copy" style="margin-right:10px;"></i> Copy text</button>` : ''}
+        ${canDeleteAll ? `<button type="button" class="btn-secondary" style="width:100%;padding:12px;border-radius:12px;color:#f87171;font-weight:600;text-align:left;" onclick="document.getElementById('msg-action-sheet')?.remove(); execDeleteMessage('${messageId}', 'everyone')"><i class="fas fa-trash-alt" style="margin-right:10px;"></i> Delete for everyone</button>` : ''}
+        <button type="button" class="btn-secondary" style="width:100%;padding:12px;border-radius:12px;font-weight:600;text-align:left;" onclick="document.getElementById('msg-action-sheet')?.remove(); execDeleteMessage('${messageId}', 'me')"><i class="fas fa-eye-slash" style="margin-right:10px;"></i> Delete for me</button>
+        <button type="button" class="btn-secondary" style="width:100%;padding:11px;border-radius:12px;opacity:0.8;" onclick="document.getElementById('msg-action-sheet')?.remove()">Cancel</button>
+      </div>
+    </div>
+  `;
+  document.body.appendChild(wrap);
+  const copyBtn = wrap.querySelector('#wa-copy-msg-btn');
+  if (copyBtn) {
+    copyBtn.onclick = () => {
+      if (navigator.clipboard) navigator.clipboard.writeText(textContent).catch(() => {});
+      showToast('Message copied!', 'success');
+      wrap.remove();
+    };
+  }
+};
+
+window.openChatActionSheet = function(chatId, chatName) {
+  if (!chatId) return;
+  document.getElementById('chat-action-sheet')?.remove();
+  if (navigator.vibrate) try { navigator.vibrate(18); } catch {}
+  const wrap = document.createElement('div');
+  wrap.id = 'chat-action-sheet';
+  wrap.style.cssText = 'position:fixed;inset:0;z-index:99999;background:rgba(0,0,0,0.68);backdrop-filter:blur(6px);display:flex;align-items:flex-end;justify-content:center;';
+  wrap.onclick = (e) => { if (e.target === wrap) wrap.remove(); };
+  wrap.innerHTML = `
+    <div class="share-sheet-box" style="padding:18px 16px 26px;">
+      <h3 style="margin:0 0 12px;font-size:1rem;">${escapeHtml(chatName || 'Chat Options')}</h3>
+      <div style="display:flex;flex-direction:column;gap:8px;">
+        <button type="button" class="btn-secondary" style="width:100%;padding:12px;border-radius:12px;color:#f87171;font-weight:600;text-align:left;" onclick="document.getElementById('chat-action-sheet')?.remove(); deleteChatById('${chatId}')"><i class="fas fa-trash-alt" style="margin-right:10px;"></i> Delete chat</button>
+        <button type="button" class="btn-secondary" style="width:100%;padding:11px;border-radius:12px;opacity:0.8;" onclick="document.getElementById('chat-action-sheet')?.remove()">Cancel</button>
+      </div>
+    </div>
+  `;
+  document.body.appendChild(wrap);
+};
+
+// Unified Long-Press (Touch + Mouse + ContextMenu) for Chat Rows & Message Bubbles
+(function bindWhatsAppLongPress() {
+  let lpTimer = null;
+  let startX = 0, startY = 0;
+
+  function clearLP() {
+    if (lpTimer) { clearTimeout(lpTimer); lpTimer = null; }
+  }
+
+  document.addEventListener('touchstart', (e) => {
+    const msgEl = e.target.closest('.message[data-id]');
+    const chatEl = !msgEl ? e.target.closest('.chat-item[data-chat-id]') : null;
+    if (!msgEl && !chatEl) return;
+    if (e.target.closest('button, a, audio, video, input')) return;
+    const t = e.touches[0];
+    startX = t.clientX;
+    startY = t.clientY;
+    clearLP();
+    lpTimer = setTimeout(() => {
+      window._swargLPTriggered = true;
+      if (msgEl) openMessageActionSheet(msgEl);
+      else if (chatEl) openChatActionSheet(chatEl.dataset.chatId, chatEl.dataset.chatName);
+    }, 420);
+  }, { passive: true });
+
+  document.addEventListener('touchmove', (e) => {
+    if (!lpTimer) return;
+    const t = e.touches[0];
+    if (Math.abs(t.clientX - startX) > 12 || Math.abs(t.clientY - startY) > 12) clearLP();
+  }, { passive: true });
+
+  document.addEventListener('touchend', clearLP, { passive: true });
+  document.addEventListener('touchcancel', clearLP, { passive: true });
+
+  // Desktop right-click support on messages & chat rows
+  document.addEventListener('contextmenu', (e) => {
+    const msgEl = e.target.closest('.message[data-id]');
+    const chatEl = !msgEl ? e.target.closest('.chat-item[data-chat-id]') : null;
+    if (msgEl) {
+      e.preventDefault();
+      openMessageActionSheet(msgEl);
+    } else if (chatEl) {
+      e.preventDefault();
+      openChatActionSheet(chatEl.dataset.chatId, chatEl.dataset.chatName);
+    }
+  });
+})();

@@ -2502,3 +2502,31 @@ input, textarea, [contenteditable="true"], .post-content, .msg-text {
   align-items: center;
   gap: 6px;
 }
+
+
+/* ========== SWARG v8.2: WHATSAPP REACTION BAR ========== */
+.wa-react-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 10px 12px;
+  margin-bottom: 14px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.07);
+}
+body.theme-light .wa-react-bar {
+  background: #f3f4f6;
+}
+.wa-react-btn {
+  background: transparent;
+  border: none;
+  font-size: 1.55rem;
+  line-height: 1;
+  cursor: pointer;
+  padding: 4px;
+  transition: transform 0.12s ease;
+}
+.wa-react-btn:active {
+  transform: scale(1.28);
+}
