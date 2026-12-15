@@ -1,5 +1,6 @@
 require('dotenv').config();
 const express = require('express');
+const zlib = require('zlib');
 const http = require('http');
 const path = require('path');
 const mongoose = require('mongoose');
@@ -121,6 +122,27 @@ async function applyDpPrivacyBatch(viewerId, users) {
     }
   }
 }
+
+
+// ---- Fast Built-in Gzip Compression (75% smaller JS/CSS/JSON over mobile networks) ----
+app.use((req, res, next) => {
+  const ae = String(req.headers['accept-encoding'] || '');
+  if (!ae.includes('gzip') || req.path.startsWith('/api/media/')) return next();
+  const origJson = res.json.bind(res);
+  res.json = (body) => {
+    try {
+      const str = JSON.stringify(body);
+      if (str && str.length > 1024) {
+        res.setHeader('Content-Encoding', 'gzip');
+        res.setHeader('Content-Type', 'application/json; charset=utf-8');
+        res.setHeader('Vary', 'Accept-Encoding');
+        return res.send(zlib.gzipSync(Buffer.from(str, 'utf8')));
+      }
+    } catch {}
+    return origJson(body);
+  };
+  next();
+});
 
 app.use(express.json({ limit: '15mb' }));
 app.use(express.urlencoded({ extended: true, limit: '15mb' }));

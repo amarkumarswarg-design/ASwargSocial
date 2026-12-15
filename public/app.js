@@ -1561,11 +1561,12 @@ function switchView(view) {
     area.innerHTML = cachedHtml;
   }
 
-  if (view === 'feed') loadFeed(true, Boolean(cachedHtml));
-  else if (view === 'search') loadSearchView();
-  else if (view === 'notifications') loadNotifications(true);
-  else if (view === 'chats') loadChatsView();
-  else if (view === 'profile') loadProfile(currentUser._id);
+  const hasCache = Boolean(cachedHtml);
+  if (view === 'feed') loadFeed(true, hasCache);
+  else if (view === 'search') loadSearchView(hasCache);
+  else if (view === 'notifications') loadNotifications(!hasCache);
+  else if (view === 'chats') loadChatsView('chats', hasCache);
+  else if (view === 'profile') loadProfile(currentUser._id, hasCache);
 }
 
 function renderSkeletons(count = 3) {
@@ -2287,9 +2288,9 @@ async function deleteNotification(notifId) {
 }
 
 // ========== SEARCH VIEW ==========
-async function loadSearchView() {
+async function loadSearchView(silent = false) {
   const area = document.getElementById('content-area');
-  area.innerHTML = `
+  if (!silent || !document.getElementById('global-search-input')) area.innerHTML = `
     <div class="search-box glass-card">
       <i class="fas fa-search"></i>
       <input type="text" id="global-search-input" placeholder="Search people by name, @username, or SSN...">
@@ -2400,18 +2401,31 @@ async function openProfileByUsername(username) {
   await loadProfile(username);
 }
 
-async function loadProfile(identifier) {
+async function loadProfile(identifier, silent = false) {
   window._lastViewedProfileId = identifier;
   const area = document.getElementById('content-area');
-  area.innerHTML = renderSkeletons(2);
+  if (!silent) area.innerHTML = renderSkeletons(2);
   try {
-    const user = await apiFetch(`/api/users/${encodeURIComponent(identifier)}`);
+    const isDirectOwn = currentUser && String(identifier) === String(currentUser._id);
+    let user, posts;
+    if (isDirectOwn) {
+      const [uRes, pRes] = await Promise.all([
+        apiFetch(`/api/users/${encodeURIComponent(identifier)}`),
+        apiFetch(`/api/posts/user/${encodeURIComponent(identifier)}`).catch(() => [])
+      ]);
+      user = uRes;
+      posts = pRes;
+    } else {
+      user = await apiFetch(`/api/users/${encodeURIComponent(identifier)}`);
+    }
     const isOwn = String(user._id) === String(currentUser._id);
     if (isOwn) currentUser = { ...currentUser, ...user };
     else apiFetch(`/api/users/${user._id}/view`, { method: 'POST' }).catch(() => {});
 
     const isLockedForMe = Boolean(user.isPrivate && !isOwn && !user.isFollowing && !isOwner());
-    const posts = isLockedForMe ? [] : await apiFetch(`/api/posts/user/${user._id}`).catch(() => []);
+    if (!isDirectOwn) {
+      posts = isLockedForMe ? [] : await apiFetch(`/api/posts/user/${user._id}`).catch(() => []);
+    }
 
     const coverStyle = user.coverBanner
       ? `style="background-image:url('${escapeHtml(user.coverBanner)}')"`
@@ -2878,9 +2892,9 @@ async function ownerDeleteUser(userId, username, fromProfile = false) {
 }
 
 // ========== CHATS, GROUPS, CONTACTS (MOBILE 100DVH + TYPING) ==========
-function loadChatsView(activeTab = 'chats') {
+function loadChatsView(activeTab = 'chats', silent = false) {
   const area = document.getElementById('content-area');
-  area.innerHTML = `
+  if (!silent || !document.getElementById('chats-view')) area.innerHTML = `
     <div id="chats-view">
       <div class="chats-header">
         <h3>Messages</h3>
@@ -3824,7 +3838,7 @@ function openGoogleUsernameModal(info) {
   if (existing) existing.remove();
   const wrap = document.createElement('div');
   wrap.id = 'google-username-modal';
-  wrap.style.cssText = 'position:fixed;inset:0;z-index:9999;background:rgba(5,8,20,0.82);backdrop-filter:blur(8px);display:flex;align-items:center;justify-content:center;padding:18px;';
+  wrap.style.cssText = 'position:fixed;inset:0;z-index:99999;background:rgba(5,8,20,0.82);backdrop-filter:blur(8px);display:flex;align-items:center;justify-content:center;padding:18px;';
   wrap.innerHTML = `
     <div style="width:100%;max-width:380px;background:var(--bg-card,#111827);border:1px solid rgba(255,255,255,0.14);border-radius:18px;padding:22px;box-shadow:0 20px 50px rgba(0,0,0,0.5);">
       <h3 style="margin:0 0 6px;font-size:1.15rem;color:#fff;">Choose your @username</h3>
@@ -4143,7 +4157,7 @@ function openAboutAccountModal() {
 
   const wrap = document.createElement('div');
   wrap.id = 'about-account-modal';
-  wrap.style.cssText = 'position:fixed;inset:0;z-index:9999;background:rgba(5,8,20,0.8);backdrop-filter:blur(8px);display:flex;align-items:center;justify-content:center;padding:18px;';
+  wrap.style.cssText = 'position:fixed;inset:0;z-index:99999;background:rgba(5,8,20,0.8);backdrop-filter:blur(8px);display:flex;align-items:center;justify-content:center;padding:18px;';
   wrap.onclick = (e) => { if (e.target === wrap) wrap.remove(); };
   wrap.innerHTML = `
     <div style="width:100%;max-width:370px;background:var(--bg-card,#111827);border:1px solid rgba(255,255,255,0.14);border-radius:18px;padding:20px;box-shadow:0 20px 50px rgba(0,0,0,0.5);">
@@ -4291,7 +4305,7 @@ function openCustomLocationPicker(mode) {
 
   const wrap = document.createElement('div');
   wrap.id = 'custom-loc-picker-modal';
-  wrap.style.cssText = 'position:fixed;inset:0;z-index:9999;background:rgba(5,8,20,0.82);backdrop-filter:blur(8px);display:flex;align-items:center;justify-content:center;padding:18px;';
+  wrap.style.cssText = 'position:fixed;inset:0;z-index:99999;background:rgba(5,8,20,0.82);backdrop-filter:blur(8px);display:flex;align-items:center;justify-content:center;padding:18px;';
   wrap.innerHTML = `
     <div style="width:100%;max-width:370px;background:var(--bg-card,#111827);border:1px solid rgba(255,255,255,0.14);border-radius:18px;padding:20px;">
       <h3 style="margin:0 0 6px;font-size:1.08rem;color:#fff;">${isRegion ? 'Choose Region' : 'Choose Country'}</h3>
