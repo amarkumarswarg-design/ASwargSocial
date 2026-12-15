@@ -17,6 +17,8 @@ const messageSchema = new mongoose.Schema({
   content: { type: String, trim: true },
   media: [mediaItemSchema],
   readBy: [{ type: mongoose.Schema.Types.ObjectId, ref: 'User' }],
+  deletedFor: [{ type: mongoose.Schema.Types.ObjectId, ref: 'User' }],
+  deletedForEveryone: { type: Boolean, default: false },
   createdAt: { type: Date, default: Date.now }
 });
 

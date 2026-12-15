@@ -765,6 +765,7 @@ io.on('connection', (socket) => {
       chat.lastMessage = message._id;
       chat.updatedAt = Date.now();
       await chat.save();
+      await Chat.collection.updateOne({ _id: chat._id }, { $pull: { deletedBy: { $in: [socket.userId, new mongoose.Types.ObjectId(to.toString())] } } });
 
       await message.populate('sender', 'name username profilePic verified ownerBadge isBroadcast');
       const payload = {
@@ -3376,7 +3377,7 @@ app.delete('/api/posts/:postId', authMiddleware, async (req, res) => {
 // ---- Chat & Messages ----
 app.get('/api/chats', authMiddleware, async (req, res) => {
   try {
-    const chats = await Chat.find({ participants: req.user._id })
+    const chats = await Chat.find({ participants: req.user._id, deletedBy: { $ne: req.user._id } })
       .populate('participants', 'name username profilePic verified ownerBadge isDeactivated')
       .populate('lastMessage')
       .sort({ updatedAt: -1 })
@@ -3580,9 +3581,10 @@ app.get('/api/chats/:chatId/messages', authMiddleware, async (req, res) => {
     Message.collection.deleteMany({ chat: chat._id, expiresAt: { $lte: now } }).catch(() => {});
     const messages = await Message.find({
       chat: chat._id,
+      deletedFor: { $ne: req.user._id },
       $or: [{ expiresAt: { $exists: false } }, { expiresAt: { $gt: now } }]
     })
-      .populate('sender', 'name username profilePic verified ownerBadge')
+      .populate('sender', 'name username profilePic verified ownerBadge isDeactivated')
       .sort({ createdAt: 1 })
       .lean();
     await Message.updateMany(
@@ -3595,7 +3597,12 @@ app.get('/api/chats/:chatId/messages', authMiddleware, async (req, res) => {
         io.to(msg.sender._id.toString()).emit('message read', { messageId: msg._id });
       }
     }
-    res.json(messages.filter(m => m.sender));
+    res.json(messages.map(m => ({
+      ...m,
+      sender: (m.sender && !m.sender.isDeactivated)
+        ? m.sender
+        : { _id: 'deleted', name: 'Deleted Account', username: 'deleted_account', profilePic: '', isDeletedAccount: true }
+    })));
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -3621,10 +3628,18 @@ app.get('/api/groups/:groupId/messages', authMiddleware, async (req, res) => {
 
 app.delete('/api/messages/:messageId', authMiddleware, async (req, res) => {
   try {
+    const mode = (req.query.mode || req.body?.mode || 'everyone').toLowerCase();
     const message = await Message.findById(req.params.messageId);
     if (!message) return res.status(404).json({ error: 'Message not found' });
+
+    if (mode === 'me') {
+      await Message.updateOne({ _id: message._id }, { $addToSet: { deletedFor: req.user._id } });
+      return res.json({ message: 'Deleted for you', mode: 'me', messageId: message._id });
+    }
+
+    // Delete for everyone (sender, owner, or group admin)
     if (message.sender.toString() === req.user._id.toString() || isOwnerUser(req.user)) {
-      // sender or owner can delete
+      // allowed
     } else if (message.group) {
       const group = await Group.findById(message.group);
       if (!group) return res.status(404).json({ error: 'Group not found' });
@@ -3632,26 +3647,54 @@ app.delete('/api/messages/:messageId', authMiddleware, async (req, res) => {
         return res.status(403).json({ error: 'Not authorized' });
       }
     } else {
-      return res.status(403).json({ error: 'Not authorized' });
+      return res.status(403).json({ error: 'You can only delete your own messages for everyone' });
     }
-    await message.deleteOne();
+
+    message.deletedForEveryone = true;
+    message.content = '';
+    message.media = [];
+    await message.save();
+
     if (message.group) {
-      io.to(`group_${message.group}`).emit('message deleted', { messageId: message._id });
+      io.to(`group_${message.group}`).emit('message deleted', { messageId: message._id, mode: 'everyone' });
     } else if (message.chat) {
-      const chat = await Chat.findById(message.chat).lean();
+      const chat = await Chat.findById(message.chat);
       if (chat) {
-        chat.participants.forEach(p => {
-          io.to(p.toString()).emit('message deleted', { messageId: message._id });
-        });
+        chat.participants.forEach(p => io.to(p.toString()).emit('message deleted', { messageId: message._id, mode: 'everyone' }));
       }
     }
-    res.json({ message: 'Message deleted' });
+    res.json({ message: 'Deleted for everyone', mode: 'everyone', messageId: message._id });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
 });
 
-// ========== Message Reactions ==========
+app.delete('/api/chats/:chatId', authMiddleware, async (req, res) => {
+  try {
+    if (!mongoose.Types.ObjectId.isValid(req.params.chatId)) {
+      return res.status(400).json({ error: 'Invalid chat ID' });
+    }
+    const chat = await Chat.findOne({ _id: req.params.chatId, participants: req.user._id }).populate('participants', '_id isDeactivated');
+    if (!chat) return res.status(404).json({ error: 'Chat not found' });
+
+    const other = (chat.participants || []).find(p => p && p._id.toString() !== req.user._id.toString());
+    const otherMissing = !other;
+    // Mark all messages in this chat as deletedFor this user
+    await Message.updateMany({ chat: chat._id }, { $addToSet: { deletedFor: req.user._id } });
+
+    if (otherMissing) {
+      // Permanently purge orphaned chat with already-deleted user
+      await Message.deleteMany({ chat: chat._id });
+      await Chat.deleteOne({ _id: chat._id });
+    } else {
+      await Chat.collection.updateOne({ _id: chat._id }, { $addToSet: { deletedBy: req.user._id } });
+    }
+    res.json({ ok: true, message: 'Chat deleted' });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 app.post('/api/messages/:messageId/react', authMiddleware, async (req, res) => {
   try {
     const { emoji } = req.body;

@@ -3019,8 +3019,13 @@ async function loadChatsList() {
             <div class="chat-name">${escapeHtml(u.name)} ${renderBadges(u)}</div>
             <div class="chat-last">${escapeHtml(lastText)}</div>
           </div>
-          <div class="chat-time">${timeAgo(c.updatedAt)}</div>
-          ${c.unreadCount > 0 ? `<div class="unread-badge">${c.unreadCount}</div>` : ''}
+          <div style="display:flex;flex-direction:column;align-items:flex-end;gap:4px;">
+            <div class="chat-time">${timeAgo(c.updatedAt)}</div>
+            <div style="display:flex;align-items:center;gap:6px;">
+              ${c.unreadCount > 0 ? `<div class="unread-badge">${c.unreadCount}</div>` : ''}
+              <button type="button" class="chat-row-del-btn" title="Delete Chat" onclick="event.stopPropagation(); deleteChatById('${c._id}')"><i class="fas fa-trash-alt"></i></button>
+            </div>
+          </div>
         </div>
       `;
     }).join('');
@@ -3194,16 +3199,25 @@ async function openPrivateChat(user, chatId = null) {
     titleHtml: isDeletedAcc ? 'Deleted Account' : `${escapeHtml(user.name)} ${renderBadges(user)}`,
     subtitleText: isDeletedAcc ? 'Account deleted' : (isOnline ? 'Online' : 'Offline'),
     subtitleColor: isOnline ? '#10b981' : 'var(--text-secondary)',
-    rightBtnHtml: `
+    rightBtnHtml: isDeletedAcc ? `
+      <div style="margin-left:auto;display:flex;align-items:center;gap:2px;">
+        <button type="button" class="btn-icon delete-chat-hdr-btn" onclick="confirmDeleteActiveChat()" title="Delete Chat"><i class="fas fa-trash-alt" style="color:#f87171;"></i></button>
+      </div>
+    ` : `
       <div style="margin-left:auto;display:flex;align-items:center;gap:2px;">
         <button type="button" class="btn-icon" onclick="startOutgoingCall('audio')" title="Voice Call"><i class="fas fa-phone"></i></button>
         <button type="button" class="btn-icon" onclick="startOutgoingCall('video')" title="Video Call"><i class="fas fa-video"></i></button>
         <button type="button" class="btn-icon" id="chat-mute-btn" onclick="toggleChatMute()" title="Mute Notifications"><i class="fas fa-bell"></i></button>
         <button type="button" class="btn-icon" id="chat-disappear-btn" onclick="toggleChatDisappearing()" title="24h Disappearing Messages"><i class="fas fa-clock"></i></button>
         <button type="button" class="btn-icon" onclick="cycleChatWallpaper()" title="Chat Wallpaper"><i class="fas fa-image"></i></button>
+        <button type="button" class="btn-icon delete-chat-hdr-btn" onclick="confirmDeleteActiveChat()" title="Delete Chat"><i class="fas fa-trash-alt" style="color:#f87171;"></i></button>
       </div>
     `
   });
+  if (isDeletedAcc) {
+    const inpArea = document.querySelector('.chat-input-area');
+    if (inpArea) inpArea.innerHTML = '<div class="deleted-chat-banner"><i class="fas fa-ban"></i> You cannot send messages to a Deleted Account</div>';
+  }
 
   try {
     let cid = chatId;
@@ -3485,13 +3499,15 @@ function appendMessageToChat(m, scroll = true) {
 
   div.innerHTML = `
     ${activeChat?.type === 'group' && !isOwn ? `<div style="font-size:0.72rem;font-weight:600;color:var(--primary-light);margin-bottom:2px;">${escapeHtml(m.sender?.name || 'Member')}</div>` : ''}
-    ${m.content ? `<div>${escapeHtml(m.content)}</div>` : ''}
-    ${mediaHtml}
+    ${m.deletedForEveryone
+      ? '<div class="msg-deleted-placeholder"><i class="fas fa-ban"></i> This message was deleted</div>'
+      : `${m.content ? `<div class="msg-text">${escapeHtml(m.content)}</div>` : ''}${mediaHtml}`
+    }
     <div style="display:flex;align-items:center;justify-content:flex-end;gap:6px;margin-top:4px;">
       <span class="message-time">${formatClock(m.createdAt || Date.now())}</span>
-      ${isOwn ? `<span class="message-status" style="${isRead ? 'color:#38bdf8;' : ''}">${isRead ? '✓✓' : '✓'}</span>` : ''}
-      ${m._id ? `<button type="button" style="background:none;border:none;color:inherit;opacity:0.7;cursor:pointer;font-size:0.74rem;" onclick="reactMessagePrompt('${m._id}')">😊</button>` : ''}
-      ${m._id && canDelete ? `<button type="button" style="background:none;border:none;color:inherit;opacity:0.7;cursor:pointer;font-size:0.72rem;" onclick="deleteChatMessage('${m._id}')"><i class="fas fa-trash"></i></button>` : ''}
+      ${isOwn && !m.deletedForEveryone ? `<span class="message-status" style="${isRead ? 'color:#38bdf8;' : ''}">${isRead ? '✓✓' : '✓'}</span>` : ''}
+      ${m._id && !m.deletedForEveryone ? `<button type="button" style="background:none;border:none;color:inherit;opacity:0.7;cursor:pointer;font-size:0.74rem;" onclick="reactMessagePrompt('${m._id}')">😊</button>` : ''}
+      ${m._id ? `<button type="button" style="background:none;border:none;color:inherit;opacity:0.7;cursor:pointer;font-size:0.72rem;" onclick="openDeleteMessageSheet('${m._id}', ${canDelete && !m.deletedForEveryone})"><i class="fas fa-trash"></i></button>` : ''}
     </div>
     <div class="msg-reactions" id="msg-react-${m._id || ''}">${renderMessageReactionsHtml(m.reactions || [])}</div>
   `;
@@ -4956,3 +4972,67 @@ window.sendPostToChatV8 = function(targetUserId, targetName, authorName, postId,
     openLoginFromPreview('login');
   }
 })();
+
+
+// ========== SWARG v8.1: DELETE FOR ME / DELETE FOR EVERYONE & DELETE CHAT ==========
+window.openDeleteMessageSheet = function(messageId, canDeleteEveryone) {
+  const existing = document.getElementById('delete-msg-sheet');
+  if (existing) existing.remove();
+  const wrap = document.createElement('div');
+  wrap.id = 'delete-msg-sheet';
+  wrap.style.cssText = 'position:fixed;inset:0;z-index:99999;background:rgba(0,0,0,0.68);backdrop-filter:blur(6px);display:flex;align-items:flex-end;justify-content:center;';
+  wrap.onclick = (e) => { if (e.target === wrap) wrap.remove(); };
+  wrap.innerHTML = `
+    <div class="share-sheet-box" style="padding:18px 16px 26px;">
+      <h3 style="margin:0 0 12px;font-size:1rem;">Delete message?</h3>
+      <div style="display:flex;flex-direction:column;gap:8px;">
+        ${canDeleteEveryone ? `<button type="button" class="btn-secondary" style="width:100%;padding:12px;border-radius:12px;color:#f87171;font-weight:600;text-align:left;" onclick="execDeleteMessage('${messageId}', 'everyone')"><i class="fas fa-trash-alt" style="margin-right:8px;"></i> Delete for everyone</button>` : ''}
+        <button type="button" class="btn-secondary" style="width:100%;padding:12px;border-radius:12px;font-weight:600;text-align:left;" onclick="execDeleteMessage('${messageId}', 'me')"><i class="fas fa-eye-slash" style="margin-right:8px;"></i> Delete for me</button>
+        <button type="button" class="btn-secondary" style="width:100%;padding:11px;border-radius:12px;opacity:0.8;" onclick="document.getElementById('delete-msg-sheet')?.remove()">Cancel</button>
+      </div>
+    </div>
+  `;
+  document.body.appendChild(wrap);
+};
+
+window.execDeleteMessage = async function(messageId, mode) {
+  document.getElementById('delete-msg-sheet')?.remove();
+  try {
+    await apiFetch(`/api/messages/${messageId}?mode=${mode}`, { method: 'DELETE' });
+    const el = document.querySelector(`.message[data-id="${messageId}"]`);
+    if (mode === 'me') {
+      el?.remove();
+      showToast('Deleted for you', 'info');
+    } else if (el) {
+      el.innerHTML = '<div class="msg-deleted-placeholder"><i class="fas fa-ban"></i> This message was deleted</div>';
+      showToast('Deleted for everyone', 'info');
+    }
+  } catch (err) {
+    showToast(err.message || 'Could not delete message', 'error');
+  }
+};
+
+window.deleteChatById = async function(chatId) {
+  if (!chatId) return;
+  const ok = await showConfirm('Delete Chat', 'Remove this conversation and its messages from your chat list?');
+  if (!ok) return;
+  try {
+    await apiFetch(`/api/chats/${chatId}`, { method: 'DELETE' });
+    showToast('Chat deleted', 'success');
+    if (activeChat && String(activeChat.chatId) === String(chatId)) {
+      closeActiveChat();
+    } else {
+      loadChatsList();
+    }
+  } catch (err) {
+    showToast(err.message || 'Failed to delete chat', 'error');
+  }
+};
+
+window.confirmDeleteActiveChat = function() {
+  if (activeChat?.chatId) {
+    deleteChatById(activeChat.chatId);
+  } else {
+    closeActiveChat();
+  }
+};
