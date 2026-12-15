@@ -904,20 +904,46 @@ app.post('/api/push/fcm-token', authMiddleware, async (req, res) => {
   }
 });
 
-// ---- Continue with Google (Firebase ID Token Auth + Auto-Register) ----
+// ---- Continue with Google (Native Google ID Token + Firebase ID Token + Auto-Register) ----
+const SWARG_GOOGLE_WEB_CLIENT_ID = '435874105859-jv5hk1phl0s0d6qgoi78v4aviq1u58e6.apps.googleusercontent.com';
 app.post('/api/auth/google', async (req, res) => {
   try {
-    if (!firebaseReady || !firebaseAdmin) {
-      return res.status(503).json({ error: 'Google Sign-In is being configured on server (FIREBASE_SERVICE_ACCOUNT missing).' });
+    const googleIdToken = String(req.body?.googleIdToken || '').trim();
+    const fbIdToken = String(req.body?.idToken || '').trim();
+    if (!googleIdToken && !fbIdToken) {
+      return res.status(400).json({ error: 'Missing Google ID token' });
     }
-    const idToken = String(req.body?.idToken || '').trim();
-    if (!idToken) return res.status(400).json({ error: 'Missing Google ID token' });
 
-    const decoded = await firebaseAdmin.auth().verifyIdToken(idToken);
-    const googleUid = decoded.uid;
-    const email = (decoded.email || '').trim().toLowerCase();
-    const displayName = (decoded.name || (email ? email.split('@')[0] : 'Swarg User')).trim();
-    const photoUrl = decoded.picture || '';
+    let googleUid = '';
+    let email = '';
+    let displayName = '';
+    let photoUrl = '';
+
+    if (googleIdToken) {
+      // Verify Google ID Token directly via Google tokeninfo (Native Android Credential Manager & Web One-Tap)
+      const tRes = await fetch(`https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(googleIdToken)}`);
+      if (!tRes.ok) {
+        return res.status(401).json({ error: 'Invalid Google sign-in token. Please try again.' });
+      }
+      const info = await tRes.json();
+      if (info.aud !== SWARG_GOOGLE_WEB_CLIENT_ID) {
+        return res.status(401).json({ error: 'Google token audience mismatch.' });
+      }
+      googleUid = String(info.sub || '').trim();
+      email = String(info.email || '').trim().toLowerCase();
+      displayName = String(info.name || (email ? email.split('@')[0] : 'Swarg User')).trim();
+      photoUrl = String(info.picture || '').trim();
+    } else {
+      if (!firebaseReady || !firebaseAdmin) {
+        return res.status(503).json({ error: 'Google Sign-In is being configured on server (FIREBASE_SERVICE_ACCOUNT missing).' });
+      }
+      const decoded = await firebaseAdmin.auth().verifyIdToken(fbIdToken);
+      googleUid = decoded.uid;
+      email = (decoded.email || '').trim().toLowerCase();
+      displayName = (decoded.name || (email ? email.split('@')[0] : 'Swarg User')).trim();
+      photoUrl = decoded.picture || '';
+    }
+    if (!googleUid) return res.status(401).json({ error: 'Invalid Google account data.' });
 
     let user = await User.findOne({ $or: [{ googleUid }, ...(email ? [{ email }] : [])] });
     if (!user) {

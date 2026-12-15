@@ -3761,71 +3761,150 @@ function getSwargFirebaseAuth() {
   return null;
 }
 
+const SWARG_GOOGLE_WEB_CLIENT_ID = '435874105859-jv5hk1phl0s0d6qgoi78v4aviq1u58e6.apps.googleusercontent.com';
+let swargLatestApkUrl = 'https://github.com/amarkumarswarg-design/SwargSocial-Android/releases/latest';
+
+function isRunningInsideSwargApk() {
+  return Boolean(window.SwargNative) || /SwargSocialAndroid/i.test(navigator.userAgent || '');
+}
+
+async function finishGoogleTokenLogin(payload) {
+  const btn = document.getElementById('google-auth-btn');
+  try {
+    const res = await fetch('/api/auth/google', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Google login failed');
+    localStorage.setItem('token', data.token);
+    if (typeof token !== 'undefined') { try { token = data.token; } catch {} }
+    if (typeof currentUser !== 'undefined') { try { currentUser = data.user; } catch {} }
+    window.location.reload();
+  } catch (err) {
+    showToast(err?.message || 'Google Sign-In failed.', 'error');
+    if (btn) { btn.disabled = false; btn.style.opacity = '1'; }
+  }
+}
+
 async function completeGoogleBackendLogin(fbUser) {
   if (!fbUser) return;
   const idToken = await fbUser.getIdToken();
-  const res = await fetch('/api/auth/google', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ idToken })
+  await finishGoogleTokenLogin({ idToken });
+}
+
+// Native Android APK callback when user picks a Gmail account from the in-app bottom sheet
+window.onNativeGoogleToken = async function(googleIdToken) {
+  if (!googleIdToken) {
+    window.onNativeGoogleError('No token received');
+    return;
+  }
+  await finishGoogleTokenLogin({ googleIdToken });
+};
+
+window.onNativeGoogleError = function(msg) {
+  const btn = document.getElementById('google-auth-btn');
+  if (btn) { btn.disabled = false; btn.style.opacity = '1'; }
+  if (msg && msg !== 'cancelled') {
+    showToast(msg, 'error');
+  }
+};
+
+let swargGisInitialized = false;
+function ensureWebGoogleOneTap() {
+  if (swargGisInitialized || !window.google?.accounts?.id) return swargGisInitialized;
+  window.google.accounts.id.initialize({
+    client_id: SWARG_GOOGLE_WEB_CLIENT_ID,
+    callback: async (response) => {
+      if (response && response.credential) {
+        await finishGoogleTokenLogin({ googleIdToken: response.credential });
+      }
+    },
+    use_fedcm_for_prompt: true
   });
-  const data = await res.json();
-  if (!res.ok) throw new Error(data.error || 'Google login failed');
-  localStorage.setItem('token', data.token);
-  if (typeof token !== 'undefined') { try { token = data.token; } catch {} }
-  if (typeof currentUser !== 'undefined') { try { currentUser = data.user; } catch {} }
-  window.location.reload();
+  swargGisInitialized = true;
+  return true;
 }
 
 async function signInWithGoogleSwarg() {
   const btn = document.getElementById('google-auth-btn');
+  if (btn) { btn.disabled = true; btn.style.opacity = '0.7'; }
+
+  // 1. Inside Official Android APK: open Native Android in-app Google Account Picker (ZERO browser redirect!)
+  if (window.SwargNative && typeof window.SwargNative.signInWithGoogle === 'function') {
+    try {
+      window.SwargNative.signInWithGoogle();
+      return;
+    } catch (e) {
+      // fall through if older APK
+    }
+  }
+
+  // 2. On Chrome/Web Browser: try Google Identity Services One-Tap account picker first
+  if (ensureWebGoogleOneTap()) {
+    try {
+      let handled = false;
+      window.google.accounts.id.prompt((notification) => {
+        if (notification.isNotDisplayed() || notification.isSkippedMoment()) {
+          if (!handled) {
+            handled = true;
+            fallbackFirebasePopupLogin();
+          }
+        } else if (notification.isDismissedMoment()) {
+          if (btn) { btn.disabled = false; btn.style.opacity = '1'; }
+        }
+      });
+      return;
+    } catch {}
+  }
+
+  // 3. Clean Popup fallback (never broken cross-origin redirect)
+  await fallbackFirebasePopupLogin();
+}
+
+async function fallbackFirebasePopupLogin() {
+  const btn = document.getElementById('google-auth-btn');
   const auth = getSwargFirebaseAuth();
   if (!auth) {
-    return showToast('Google Sign-In is still loading, please try again in a second.', 'warning');
+    if (btn) { btn.disabled = false; btn.style.opacity = '1'; }
+    return showToast('Google Sign-In is still loading, please try again.', 'warning');
   }
   const provider = new window.firebase.auth.GoogleAuthProvider();
   provider.setCustomParameters({ prompt: 'select_account' });
-  if (btn) { btn.disabled = true; btn.style.opacity = '0.7'; }
   try {
     const result = await auth.signInWithPopup(provider);
     await completeGoogleBackendLogin(result.user);
   } catch (err) {
-    if (err?.code === 'auth/popup-blocked' || err?.code === 'auth/operation-not-supported-in-this-environment') {
-      try {
-        await auth.signInWithRedirect(provider);
-        return;
-      } catch (re) {
-        showToast(re?.message || 'Google Sign-In failed.', 'error');
-      }
-    } else if (err?.code !== 'auth/popup-closed-by-user' && err?.code !== 'auth/cancelled-popup-request') {
-      showToast(err?.message || 'Google Sign-In failed.', 'error');
+    if (err?.code !== 'auth/popup-closed-by-user' && err?.code !== 'auth/cancelled-popup-request') {
+      showToast(err?.message || 'Google Sign-In failed. Try in Official Android App.', 'error');
     }
     if (btn) { btn.disabled = false; btn.style.opacity = '1'; }
   }
 }
 
-// Handle redirect result if mobile browser/WebView used redirect flow
-(function handleGoogleRedirectReturn() {
-  const auth = getSwargFirebaseAuth();
-  if (!auth) return;
-  auth.getRedirectResult().then(async (res) => {
-    if (res && res.user && !localStorage.getItem('token')) {
-      await completeGoogleBackendLogin(res.user);
-    }
-  }).catch(() => {});
-})();
+function downloadOfficialSwargApk() {
+  window.open(swargLatestApkUrl, '_blank', 'noopener');
+}
 
-// Hide "Download Android App" buttons inside the official Android APK; update direct link on Web
+// Hide "Download Android App" buttons inside the official Android APK; show APK banner & update link on Web
 (function setupWebDownloadButtons() {
-  const isNativeApk = Boolean(window.SwargNative) || /SwargSocialAndroid/i.test(navigator.userAgent || '');
+  const isNativeApk = isRunningInsideSwargApk();
   const btns = document.querySelectorAll('.web-only-apk-btn');
   if (isNativeApk) {
     btns.forEach(el => { el.style.display = 'none'; });
     return;
   }
+  // Show Official Android APK banner to web visitors (unless dismissed this session)
+  if (sessionStorage.getItem('swarg_install_dismissed') !== '1') {
+    document.getElementById('install-app-banner')?.classList.remove('hidden');
+  }
   fetch('/api/app/download-info').then(r => r.ok ? r.json() : null).then(info => {
     if (info && info.url) {
-      btns.forEach(el => { el.setAttribute('href', info.url); });
+      swargLatestApkUrl = info.url;
+      btns.forEach(el => {
+        if (el.tagName === 'A') el.setAttribute('href', info.url);
+      });
     }
   }).catch(() => {});
 })();
