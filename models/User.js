@@ -33,6 +33,9 @@ const userSchema = new mongoose.Schema({
     location: { type: String, enum: ['public', 'private'], default: 'public' },
     relationship: { type: String, enum: ['public', 'private'], default: 'public' }
   },
+  isDeactivated: { type: Boolean, default: false, index: true },
+  pendingDeletionAt: { type: Date, default: null },
+  deleteScheduledFor: { type: Date, default: null },
   createdAt: { type: Date, default: Date.now },
   updatedAt: { type: Date, default: Date.now }
 });

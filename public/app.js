@@ -1067,6 +1067,10 @@ function connectSocket() {
     }
   });
 
+  socket.on('message error', (d) => {
+    showToast(d?.error || 'Could not send message.', 'warning');
+  });
+
   socket.on('message sent', (data) => {
     const pending = document.querySelector('.message.own[data-pending="true"]');
     if (pending && data?._id) {
@@ -3007,8 +3011,8 @@ async function loadChatsList() {
       return `
         <div class="chat-item" onclick='openPrivateChat(${escapeHtml(JSON.stringify(u))}, "${c._id}")'>
           <div style="position:relative;">
-            ${getAvatarHtml(u, 48)}
-            ${isOnline ? '<span style="position:absolute;bottom:2px;right:2px;width:11px;height:11px;border-radius:50%;background:#10b981;border:2px solid var(--bg);"></span>' : ''}
+            ${u.isDeletedAccount ? '<div class="deleted-avatar-circle" style="width:48px;height:48px;font-size:1.1rem;"><i class="fas fa-user-slash"></i></div>' : getAvatarHtml(u, 48)}
+            ${(!u.isDeletedAccount && isOnline) ? '<span style="position:absolute;bottom:2px;right:2px;width:11px;height:11px;border-radius:50%;background:#10b981;border:2px solid var(--bg);"></span>' : ''}
           </div>
           <div class="chat-info">
             <div class="chat-name">${escapeHtml(u.name)} ${renderBadges(u)}</div>
@@ -3182,11 +3186,12 @@ async function openPrivateChat(user, chatId = null) {
   activeChat = { type: 'private', id: user._id, chatId, user };
   document.body.classList.add('chat-fullscreen');
 
-  const isOnline = onlineUserIds.has(String(user._id));
+  const isDeletedAcc = !!user.isDeletedAccount || String(user._id) === 'deleted';
+  const isOnline = !isDeletedAcc && onlineUserIds.has(String(user._id));
   renderChatWindowShell({
-    avatarHtml: getAvatarHtml(user, 38),
-    titleHtml: `${escapeHtml(user.name)} ${renderBadges(user)}`,
-    subtitleText: isOnline ? 'Online' : 'Offline',
+    avatarHtml: isDeletedAcc ? '<div class="deleted-avatar-circle"><i class="fas fa-user-slash"></i></div>' : getAvatarHtml(user, 38),
+    titleHtml: isDeletedAcc ? 'Deleted Account' : `${escapeHtml(user.name)} ${renderBadges(user)}`,
+    subtitleText: isDeletedAcc ? 'Account deleted' : (isOnline ? 'Online' : 'Offline'),
     subtitleColor: isOnline ? '#10b981' : 'var(--text-secondary)',
     rightBtnHtml: `
       <div style="margin-left:auto;display:flex;align-items:center;gap:2px;">
@@ -3729,9 +3734,11 @@ async function openPrivacySettingsModal() {
     const cEl = document.getElementById('privacy-calls');
     const dEl = document.getElementById('privacy-dp');
     const sEl = document.getElementById('privacy-stories');
+    const mEl = document.getElementById('privacy-messages');
     if (cEl) cEl.value = p.calls || 'everyone';
     if (dEl) dEl.value = p.dp || 'everyone';
     if (sEl) sEl.value = p.stories || 'everyone';
+    if (mEl) mEl.value = p.messages || 'everyone';
   } catch {}
 }
 
@@ -3739,12 +3746,13 @@ async function savePrivacySettings() {
   const calls = document.getElementById('privacy-calls')?.value || 'everyone';
   const dp = document.getElementById('privacy-dp')?.value || 'everyone';
   const stories = document.getElementById('privacy-stories')?.value || 'everyone';
+  const messages = document.getElementById('privacy-messages')?.value || 'everyone';
   try {
     await apiFetch('/api/users/privacy', {
       method: 'PUT',
-      body: JSON.stringify({ calls, dp, stories })
+      body: JSON.stringify({ calls, dp, stories, messages })
     });
-    if (currentUser) currentUser.privacySettings = { calls, dp, stories };
+    if (currentUser) currentUser.privacySettings = { calls, dp, stories, messages };
     document.getElementById('privacy-settings-modal')?.classList.remove('active');
     showToast('Privacy settings saved!', 'success');
   } catch (err) {
@@ -4719,3 +4727,231 @@ async function loadCallsList() {
     container.innerHTML = `<div class="empty-state">${escapeHtml(err.message || 'Failed to load calls')}</div>`;
   }
 }
+
+
+// ========== SWARG v8.0: UPGRADED SHARE SHEET (SEARCH + AVAILABLE PEOPLE) & PUBLIC POST PREVIEW ==========
+window.sharePost = async function(postId, authorName) {
+  const existing = document.getElementById('share-chat-sheet');
+  if (existing) existing.remove();
+  const shareUrl = `${window.location.origin}/p/${postId}`;
+
+  const wrap = document.createElement('div');
+  wrap.id = 'share-chat-sheet';
+  wrap.style.cssText = 'position:fixed;inset:0;z-index:99999;background:rgba(0,0,0,0.72);backdrop-filter:blur(8px);display:flex;align-items:flex-end;justify-content:center;';
+  wrap.onclick = (e) => { if (e.target === wrap) wrap.remove(); };
+  wrap.innerHTML = `
+    <div class="share-sheet-box">
+      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:10px;">
+        <h3 style="margin:0;font-size:1.05rem;">Share Post</h3>
+        <button type="button" onclick="document.getElementById('share-chat-sheet').remove()" style="background:none;border:none;color:var(--text-secondary);font-size:1.35rem;cursor:pointer;">&times;</button>
+      </div>
+      <div class="share-search-wrap">
+        <i class="fas fa-search"></i>
+        <input id="share-user-search" type="text" placeholder="Search people by name or @username..." autocomplete="off">
+      </div>
+      <div id="share-chat-list" style="max-height:240px;overflow-y:auto;margin-bottom:12px;">
+        <div style="font-size:0.84rem;color:var(--text-secondary);padding:10px 0;">Loading people...</div>
+      </div>
+      <div style="display:flex;gap:8px;">
+        <button type="button" id="share-copy-btn" class="btn-secondary" style="flex:1;padding:11px;border-radius:12px;font-weight:600;"><i class="fas fa-link"></i> Copy Link</button>
+        <button type="button" id="share-native-btn" class="btn-primary" style="flex:1;padding:11px;border-radius:12px;font-weight:600;"><i class="fas fa-share-alt"></i> Share App</button>
+      </div>
+    </div>
+  `;
+  document.body.appendChild(wrap);
+
+  wrap.querySelector('#share-copy-btn').onclick = () => {
+    if (navigator.clipboard) navigator.clipboard.writeText(shareUrl).catch(() => {});
+    showToast('Public post link copied!', 'success');
+    wrap.remove();
+  };
+  wrap.querySelector('#share-native-btn').onclick = () => {
+    if (navigator.share) {
+      navigator.share({ title: `Post by ${authorName || 'Swarg User'} on Swarg Social`, url: shareUrl }).catch(() => {});
+    } else {
+      if (navigator.clipboard) navigator.clipboard.writeText(shareUrl).catch(() => {});
+      showToast('Public post link copied!', 'success');
+    }
+    wrap.remove();
+  };
+
+  const listEl = wrap.querySelector('#share-chat-list');
+  const searchInput = wrap.querySelector('#share-user-search');
+  let basePeople = [];
+
+  function renderSharePeople(people) {
+    if (!people.length) {
+      listEl.innerHTML = '<div style="font-size:0.84rem;color:var(--text-secondary);padding:12px 4px;text-align:center;">No matching users found.</div>';
+      return;
+    }
+    listEl.innerHTML = people.slice(0, 20).map(u => `
+      <div class="share-person-row">
+        <div style="display:flex;align-items:center;gap:10px;min-width:0;">
+          ${getAvatarHtml(u, 38)}
+          <div style="min-width:0;">
+            <div style="font-size:0.9rem;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(u.name || u.username)} ${renderBadges(u)}</div>
+            <div style="font-size:0.76rem;color:var(--text-secondary);">@${escapeHtml(u.username || '')}</div>
+          </div>
+        </div>
+        <button type="button" class="btn-primary" style="padding:6px 14px;font-size:0.8rem;flex-shrink:0;" onclick="sendPostToChatV8('${u._id}', '${escapeHtml(u.name || u.username)}', '${escapeHtml(authorName || '')}', '${postId}', this)">Send</button>
+      </div>
+    `).join('');
+  }
+
+  try {
+    const [chats, suggestions] = await Promise.all([
+      apiFetch('/api/chats').catch(() => []),
+      apiFetch('/api/users/suggestions').catch(() => [])
+    ]);
+    const seen = new Set([String(currentUser?._id || '')]);
+    const merged = [];
+    (Array.isArray(chats) ? chats : []).forEach(c => {
+      const u = c.otherUser;
+      if (u && u._id && !u.isDeletedAccount && !seen.has(String(u._id))) {
+        seen.add(String(u._id));
+        merged.push(u);
+      }
+    });
+    (Array.isArray(suggestions) ? suggestions : []).forEach(u => {
+      if (u && u._id && !seen.has(String(u._id))) {
+        seen.add(String(u._id));
+        merged.push(u);
+      }
+    });
+    basePeople = merged;
+    renderSharePeople(basePeople);
+  } catch {
+    listEl.innerHTML = '<div style="font-size:0.84rem;color:var(--text-secondary);padding:10px 0;">Type a name above to search people.</div>';
+  }
+
+  let searchTimer = null;
+  searchInput.addEventListener('input', () => {
+    const q = searchInput.value.trim();
+    clearTimeout(searchTimer);
+    if (!q) { renderSharePeople(basePeople); return; }
+    const localHits = basePeople.filter(u =>
+      (u.name || '').toLowerCase().includes(q.toLowerCase()) ||
+      (u.username || '').toLowerCase().includes(q.toLowerCase())
+    );
+    renderSharePeople(localHits);
+    searchTimer = setTimeout(async () => {
+      try {
+        const res = await apiFetch(`/api/users/search?q=${encodeURIComponent(q)}`);
+        const remote = (Array.isArray(res) ? res : []).filter(u => u && String(u._id) !== String(currentUser?._id));
+        renderSharePeople(remote);
+      } catch {}
+    }, 220);
+  });
+};
+
+window.sendPostToChatV8 = function(targetUserId, targetName, authorName, postId, btn) {
+  if (!socket || !targetUserId) {
+    showToast('Please wait, connecting to chat...', 'warning');
+    return;
+  }
+  const shareUrl = `${window.location.origin}/p/${postId}`;
+  socket.emit('private message', {
+    to: targetUserId,
+    content: `Shared a post by ${authorName || 'Swarg User'}: ${shareUrl}`
+  });
+  if (btn) {
+    btn.textContent = 'Sent ✓';
+    btn.disabled = true;
+    btn.style.opacity = '0.7';
+  }
+  showToast(`Post sent to ${targetName}!`, 'success');
+};
+
+// Instagram-Style Public Single-Post Preview for Unregistered Visitors (/p/:postId or /?post=:postId)
+(async function checkPublicSharedPostView() {
+  const m = window.location.pathname.match(/^\/p\/([a-fA-F0-9]{24})/);
+  const urlParams = new URLSearchParams(window.location.search);
+  const sharedPostId = (m && m[1]) || urlParams.get('post');
+  if (!sharedPostId) return;
+  if (localStorage.getItem('token')) return; // Logged-in user uses full app
+
+  const screen = document.getElementById('public-post-screen');
+  if (!screen) return;
+
+  const authScreen = document.getElementById('auth-screen');
+  if (authScreen) authScreen.classList.add('hidden');
+  screen.classList.remove('hidden');
+  screen.innerHTML = '<div class="pub-post-shell"><div class="pub-post-loading">Loading post...</div></div>';
+
+  const openLoginFromPreview = (tab = 'login') => {
+    screen.classList.add('hidden');
+    if (authScreen) authScreen.classList.remove('hidden');
+    if (tab === 'register') {
+      document.querySelector('[data-tab="register"]')?.click();
+    }
+  };
+  window._openLoginFromPreview = openLoginFromPreview;
+
+  try {
+    const res = await fetch(`/api/public/posts/${encodeURIComponent(sharedPostId)}`);
+    const data = await res.json();
+    if (!res.ok || !data || data.error) {
+      screen.innerHTML = `
+        <div class="pub-post-shell">
+          <div class="pub-top-bar">
+            <span class="pub-brand">Swarg</span>
+            <button type="button" class="btn-primary" style="padding:7px 14px;font-size:0.82rem;" onclick="window._openLoginFromPreview('login')">Log In</button>
+          </div>
+          <div class="pub-post-card" style="text-align:center;padding:32px 20px;">
+            <i class="fas fa-lock" style="font-size:2rem;opacity:0.5;margin-bottom:12px;"></i>
+            <h3 style="margin:0 0 8px;">Post Unavailable</h3>
+            <p style="color:var(--text-secondary);font-size:0.88rem;margin:0 0 18px;">${escapeHtml(data?.error || 'This post is private or has been removed.')}</p>
+            <button type="button" class="btn-primary" onclick="window._openLoginFromPreview('register')">Join Swarg Social</button>
+          </div>
+        </div>`;
+      return;
+    }
+
+    const u = data.user || {};
+    const mediaHtml = (data.media || []).map(med => {
+      if (med.type === 'video') return `<video src="${med.url}" controls playsinline style="width:100%;border-radius:14px;margin-top:10px;max-height:460px;background:#000;"></video>`;
+      return `<img src="${med.url}" alt="Post image" style="width:100%;border-radius:14px;margin-top:10px;max-height:480px;object-fit:cover;">`;
+    }).join('');
+
+    screen.innerHTML = `
+      <div class="pub-post-shell">
+        <div class="pub-top-bar">
+          <span class="pub-brand">Swarg</span>
+          <div style="display:flex;gap:8px;">
+            <button type="button" class="btn-secondary" style="padding:7px 13px;font-size:0.82rem;" onclick="window._openLoginFromPreview('login')">Log In</button>
+            <button type="button" class="btn-primary" style="padding:7px 13px;font-size:0.82rem;" onclick="window._openLoginFromPreview('register')">Sign Up</button>
+          </div>
+        </div>
+
+        <div class="pub-post-card">
+          <div style="display:flex;align-items:center;gap:10px;cursor:pointer;" onclick="window._openLoginFromPreview('register')">
+            ${getAvatarHtml(u, 42)}
+            <div>
+              <div style="font-weight:700;font-size:0.96rem;">${escapeHtml(u.name || 'Swarg User')} ${renderBadges(u)}</div>
+              <div style="font-size:0.78rem;color:var(--text-secondary);">@${escapeHtml(u.username || '')} · ${timeAgo(data.createdAt)}</div>
+            </div>
+          </div>
+
+          ${data.content ? `<div style="margin-top:12px;font-size:1rem;line-height:1.5;white-space:pre-wrap;">${escapeHtml(data.content)}</div>` : ''}
+          ${mediaHtml}
+
+          <div class="pub-post-stats" onclick="window._openLoginFromPreview('register')">
+            <span><i class="far fa-heart"></i> ${data.likesCount || 0}</span>
+            <span><i class="far fa-comment"></i> ${data.commentsCount || 0}</span>
+            <span><i class="far fa-eye"></i> ${data.views || 0}</span>
+          </div>
+        </div>
+
+        <div class="pub-cta-banner">
+          <div style="font-weight:700;font-size:0.96rem;margin-bottom:4px;">Want to like, comment or see more?</div>
+          <div style="font-size:0.82rem;color:var(--text-secondary);margin-bottom:14px;">Sign up or log in to Swarg Social to explore the full app.</div>
+          <div style="display:flex;gap:10px;">
+            <button type="button" class="btn-primary" style="flex:1;padding:11px;border-radius:12px;font-weight:600;" onclick="window._openLoginFromPreview('register')">Create Account</button>
+            <button type="button" class="btn-secondary" style="flex:1;padding:11px;border-radius:12px;font-weight:600;" onclick="window._openLoginFromPreview('login')">Log In</button>
+          </div>
+        </div>
+      </div>`;
+  } catch {
+    openLoginFromPreview('login');
+  }
+})();

@@ -46,7 +46,7 @@ function stopCallRingingPush(userId) {
   }
 }
 
-const DEFAULT_PRIVACY = { calls: 'everyone', dp: 'everyone', stories: 'everyone' };
+const DEFAULT_PRIVACY = { calls: 'everyone', dp: 'everyone', stories: 'everyone', messages: 'everyone' };
 const VALID_PRIVACY_LEVELS = new Set(['everyone', 'contacts', 'nobody']);
 
 function normalizePrivacy(raw) {
@@ -54,7 +54,8 @@ function normalizePrivacy(raw) {
   return {
     calls: VALID_PRIVACY_LEVELS.has(p.calls) ? p.calls : 'everyone',
     dp: VALID_PRIVACY_LEVELS.has(p.dp) ? p.dp : 'everyone',
-    stories: VALID_PRIVACY_LEVELS.has(p.stories) ? p.stories : 'everyone'
+    stories: VALID_PRIVACY_LEVELS.has(p.stories) ? p.stories : 'everyone',
+    messages: VALID_PRIVACY_LEVELS.has(p.messages) ? p.messages : 'everyone'
   };
 }
 
@@ -292,7 +293,24 @@ mongoose.connect(process.env.MONGO_URI, {
       Post.collection.createIndex({ createdAt: -1 }),
       Post.collection.createIndex({ user: 1, createdAt: -1 }),
       Notification.collection.createIndex({ user: 1, read: 1, createdAt: -1 }),
-      Message.collection.createIndex({ chat: 1, createdAt: -1 })
+      Message.collection.createIndex({ chat: 1, createdAt: -1 }),
+      Notification.deleteMany({ type: 'message' })
+    ]);
+    // Auto-purge accounts whose 30-day deletion grace period has expired
+    const purgeExpiredAccounts = async () => {
+      try {
+        const expired = await User.find({
+          isDeactivated: true,
+          deleteScheduledFor: { $ne: null, $lte: new Date() }
+        }).select('_id').lean();
+        for (const eu of expired) {
+          await cascadeDeleteUser(eu._id);
+        }
+      } catch (e) { console.warn('Purge expired accounts note:', e.message); }
+    };
+    purgeExpiredAccounts();
+    setInterval(purgeExpiredAccounts, 6 * 60 * 60 * 1000);
+    await Promise.allSettled([
     ]);
   } catch (maintErr) {
     console.warn('Startup maintenance note:', maintErr.message);
@@ -688,6 +706,26 @@ io.on('connection', (socket) => {
     try {
       const { to, content, media } = data;
       if (!to || (!content && (!media || !media.length))) return;
+      if (String(to) === 'deleted' || !mongoose.Types.ObjectId.isValid(to)) {
+        socket.emit('message error', { error: "You can't message a Deleted Account." });
+        return;
+      }
+      if (to.toString() !== socket.userId.toString()) {
+        const recipientUser = await User.findById(to).select('isDeactivated').lean();
+        if (!recipientUser || recipientUser.isDeactivated) {
+          socket.emit('message error', { error: "You can't message a Deleted Account." });
+          return;
+        }
+        const recPriv = await getUserPrivacy(to);
+        const canMsg = await canViewPrivacy(socket.userId, to, recPriv.messages || 'everyone');
+        if (!canMsg) {
+          const msgTxt = recPriv.messages === 'nobody'
+            ? 'This user does not accept messages.'
+            : 'This user only allows messages from their contacts.';
+          socket.emit('message error', { error: msgTxt });
+          return;
+        }
+      }
 
       const processedMedia = [];
       if (media?.length) {
@@ -758,14 +796,6 @@ io.on('connection', (socket) => {
       socket.emit('message sent', { _id: message._id, chatId: chat._id, createdAt: message.createdAt });
 
       if (to.toString() !== socket.userId.toString() && !isMutedForRecipient) {
-        const notification = new Notification({
-          user: to,
-          type: 'message',
-          from: socket.userId,
-          message: `New message from ${message.sender.name}`
-        });
-        await notification.save();
-        io.to(to).emit('new notification', { notification });
         sendPushToUser(to, { title: message.sender.name, body: message.content || (processedMedia[0]?.type === 'audio' ? '🎤 Voice message' : 'Sent a photo'), icon: message.sender.profilePic || '', tag: `swarg-pm-${socket.userId}` });
       }
     } catch (err) {
@@ -1536,6 +1566,18 @@ app.post('/api/auth/login', async (req, res) => {
     if (rawExtra?.suspended && !isOwnerUser(user)) {
       return res.status(403).json({ error: 'Your account has been suspended by Swarg Admin.' });
     }
+    let restoredFromDeletion = false;
+    if (user.isDeactivated) {
+      if (user.deleteScheduledFor && new Date(user.deleteScheduledFor) <= new Date()) {
+        await cascadeDeleteUser(user._id);
+        return res.status(410).json({ error: 'This account was permanently deleted after 30 days.' });
+      }
+      user.isDeactivated = false;
+      user.pendingDeletionAt = null;
+      user.deleteScheduledFor = null;
+      await user.save();
+      restoredFromDeletion = true;
+    }
     res.json({
       user: {
         ...user.toObject(),
@@ -2089,8 +2131,15 @@ async function handleDeleteAccount(req, res) {
     if (!isMatch) {
       return res.status(400).json({ error: 'Incorrect password' });
     }
-    await cascadeDeleteUser(req.user._id);
-    res.json({ message: 'Account deleted successfully' });
+    const now = new Date();
+    const scheduled = new Date(now.getTime() + 30 * 24 * 60 * 60 * 1000);
+    await User.findByIdAndUpdate(req.user._id, {
+      $set: { isDeactivated: true, pendingDeletionAt: now, deleteScheduledFor: scheduled }
+    });
+    res.json({
+      message: 'Account scheduled for deletion in 30 days. Log back in anytime within 30 days to restore it.',
+      deleteScheduledFor: scheduled
+    });
   } catch (err) {
     console.error('Delete account error:', err);
     res.status(500).json({ error: 'Failed to delete account: ' + err.message });
@@ -2240,7 +2289,7 @@ app.get('/api/notifications/unread-count', authMiddleware, async (req, res) => {
 
 app.get('/api/notifications', authMiddleware, async (req, res) => {
   try {
-    const notifications = await Notification.find({ user: req.user._id })
+    const notifications = await Notification.find({ user: req.user._id, type: { $ne: 'message' } })
       .populate('from', 'name username profilePic verified ownerBadge')
       .populate('post', 'content media')
       .populate('group', 'name dp')
@@ -3328,7 +3377,7 @@ app.delete('/api/posts/:postId', authMiddleware, async (req, res) => {
 app.get('/api/chats', authMiddleware, async (req, res) => {
   try {
     const chats = await Chat.find({ participants: req.user._id })
-      .populate('participants', 'name username profilePic verified ownerBadge')
+      .populate('participants', 'name username profilePic verified ownerBadge isDeactivated')
       .populate('lastMessage')
       .sort({ updatedAt: -1 })
       .lean();
@@ -3353,7 +3402,11 @@ app.get('/api/chats', authMiddleware, async (req, res) => {
     await applyDpPrivacyBatch(req.user._id, otherUsers);
 
     res.json(chats.map(c => {
-      const other = (c.participants || []).find(p => p && p._id.toString() !== req.user._id.toString());
+      const rawOther = (c.participants || []).find(p => p && p._id.toString() !== req.user._id.toString());
+      const isDeleted = !rawOther || !!rawOther.isDeactivated;
+      const other = isDeleted
+        ? { _id: 'deleted', name: 'Deleted Account', username: 'deleted_account', profilePic: '', verified: false, ownerBadge: false, isDeletedAccount: true }
+        : rawOther;
       return {
         _id: c._id,
         otherUser: other,
@@ -3361,7 +3414,7 @@ app.get('/api/chats', authMiddleware, async (req, res) => {
         updatedAt: c.updatedAt,
         disappearing24h: disMap.get(c._id.toString()) || false,
         isMuted: mutedSet.has(c._id.toString()),
-        unreadCount: unreadMap[c._id.toString()] || 0
+        unreadCount: isDeleted ? 0 : (unreadMap[c._id.toString()] || 0)
       };
     }));
   } catch (err) {
@@ -3641,6 +3694,67 @@ app.post('/api/messages/:messageId/react', authMiddleware, async (req, res) => {
 });
 
 // Catch-all
+// Public Single Post Preview API (No Login Required — Instagram Style)
+app.get('/api/public/posts/:postId', async (req, res) => {
+  try {
+    if (!mongoose.Types.ObjectId.isValid(req.params.postId)) {
+      return res.status(404).json({ error: 'Post not found' });
+    }
+    const post = await Post.findById(req.params.postId)
+      .populate('user', 'name username profilePic verified ownerBadge isDeactivated')
+      .lean();
+    if (!post || !post.user || post.user.isDeactivated || post.visibility === 'private') {
+      return res.status(404).json({ error: 'This post is private or no longer available.' });
+    }
+    Post.updateOne({ _id: post._id }, { $inc: { views: 1 } }).catch(() => {});
+    res.json({
+      _id: post._id,
+      content: post.content || '',
+      media: post.media || [],
+      likesCount: (post.likes || []).length,
+      commentsCount: (post.comments || []).length,
+      views: (post.views || 0) + 1,
+      createdAt: post.createdAt,
+      user: {
+        name: post.user.name,
+        username: post.user.username,
+        profilePic: post.user.profilePic || '',
+        verified: !!post.user.verified,
+        ownerBadge: !!post.user.ownerBadge
+      }
+    });
+  } catch (err) {
+    res.status(500).json({ error: 'Failed to load post' });
+  }
+});
+
+// Shareable Public Post Page with OpenGraph Preview for WhatsApp/Telegram
+app.get('/p/:postId', async (req, res) => {
+  try {
+    const htmlPath = path.join(__dirname, 'public', 'index.html');
+    let html = fs.readFileSync(htmlPath, 'utf8');
+    if (mongoose.Types.ObjectId.isValid(req.params.postId)) {
+      const post = await Post.findById(req.params.postId)
+        .populate('user', 'name username isDeactivated')
+        .lean();
+      if (post && post.user && !post.user.isDeactivated && post.visibility !== 'private') {
+        const title = `${post.user.name} (@${post.user.username}) on Swarg Social`;
+        const desc = (post.content || 'View this post on Swarg Social').replace(/["<>]/g, '').slice(0, 150);
+        const img = (post.media && post.media[0]?.url) || '';
+        const ogTags = `
+  <meta property="og:title" content="${title.replace(/"/g, '&quot;')}">
+  <meta property="og:description" content="${desc}">
+  ${img ? `<meta property="og:image" content="${img}">` : ''}
+  <meta property="og:type" content="article">`;
+        html = html.replace('</head>', ogTags + '\n</head>');
+      }
+    }
+    res.send(html);
+  } catch {
+    res.sendFile(path.join(__dirname, 'public', 'index.html'));
+  }
+});
+
 app.get('*', (req, res) => {
   res.sendFile(path.join(__dirname, 'public', 'index.html'));
 });

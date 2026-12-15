@@ -13,6 +13,8 @@
   <script src="https://accounts.google.com/gsi/client" async defer></script>
 </head>
 <body>
+  <!-- Instagram-Style Public Shared Post Viewer (Unregistered Visitors) -->
+  <div id="public-post-screen" class="hidden"></div>
   <script>
     (function() {
       try {
@@ -602,7 +604,7 @@
               <span class="setting-icon"><i class="fas fa-user-shield"></i></span>
               <div class="setting-text">
                 <span class="setting-title">Privacy Controls</span>
-                <span class="setting-sub">Calls, DP, Story &amp; Account lock</span>
+                <span class="setting-sub">Calls, Messages, DP &amp; Stories</span>
               </div>
             </div>
             <i class="fas fa-chevron-right" style="color:var(--text-secondary);font-size:0.78rem;"></i>
@@ -699,7 +701,7 @@
         <div class="modal-body legal-text">
           <p><strong>Swarg Social</strong> is a fast, modern social platform created by Amar Kumar.</p>
           <p>Every account gets a virtual <strong>Swarg Social Number (SSN)</strong> (e.g. <code>+999 000-XXXX</code>) used purely as a fun in-app ID — it is not a real phone number.</p>
-          <p>Version 7.6 PRO · All rights reserved.</p>
+          <p>Version 8.0 PRO · All rights reserved.</p>
         </div>
       </div>
     </div>
@@ -740,7 +742,7 @@
           <button class="close-modal"><i class="fas fa-times"></i></button>
         </div>
         <div class="modal-body">
-          <p style="font-size:0.84rem;color:var(--text-secondary);margin-bottom:14px;">Control who can call you or see your Profile Photo and Stories.</p>
+          <p style="font-size:0.84rem;color:var(--text-secondary);margin-bottom:14px;">Control who can message or call you, and who can see your DP and Stories.</p>
           <div class="privacy-row">
             <label for="privacy-calls"><i class="fas fa-phone-alt"></i> Who can call me</label>
             <select id="privacy-calls" class="privacy-select">
@@ -760,6 +762,14 @@
           <div class="privacy-row">
             <label for="privacy-stories"><i class="fas fa-circle-notch"></i> Stories / Status</label>
             <select id="privacy-stories" class="privacy-select">
+              <option value="everyone">Everyone</option>
+              <option value="contacts">My Contacts</option>
+              <option value="nobody">No one</option>
+            </select>
+          </div>
+          <div class="privacy-row">
+            <label for="privacy-messages"><i class="fas fa-comment-dots"></i> Who can message me</label>
+            <select id="privacy-messages" class="privacy-select">
               <option value="everyone">Everyone</option>
               <option value="contacts">My Contacts</option>
               <option value="nobody">No one</option>
