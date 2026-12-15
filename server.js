@@ -209,7 +209,70 @@ mongoose.connect(process.env.MONGO_URI, {
   useUnifiedTopology: true,
   connectTimeoutMS: 30000,
   socketTimeoutMS: 45000
-}).then(() => console.log('✅ MongoDB connected'))
+}).then(async () => {
+  console.log('✅ MongoDB connected');
+  try {
+    // 1. Clean ghost & duplicate Follow records so follower counts are 100% real
+    const activeUsers = await User.find({}).select('_id username ssn').lean();
+    const activeIds = activeUsers.map(u => u._id);
+    if (activeIds.length > 0) {
+      const delOrphan = await Follow.deleteMany({
+        $or: [{ follower: { $nin: activeIds } }, { following: { $nin: activeIds } }]
+      });
+      if (delOrphan.deletedCount > 0) console.log(`🧹 Removed ${delOrphan.deletedCount} ghost follow records`);
+
+      const allFollows = await Follow.find({}).select('_id follower following').lean();
+      const seenPairs = new Set();
+      const dupIds = [];
+      for (const f of allFollows) {
+        const key = `${String(f.follower)}:${String(f.following)}`;
+        if (seenPairs.has(key)) dupIds.push(f._id);
+        else seenPairs.add(key);
+      }
+      if (dupIds.length > 0) {
+        await Follow.deleteMany({ _id: { $in: dupIds } });
+        console.log(`🧹 Removed ${dupIds.length} duplicate follow records`);
+      }
+    }
+
+    // 2. Migrate legacy +1(212)... SSNs to unique +999 XXX-XXXX Swarg SSNs (@amar gets +999 000-0000)
+    const usedSsn = new Set(activeUsers.filter(u => u.ssn && u.ssn.startsWith('+999 ')).map(u => u.ssn));
+    const amarUser = activeUsers.find(u => (u.username || '').toLowerCase() === 'amar');
+    if (amarUser && !String(amarUser.ssn || '').startsWith('+999 ')) {
+      const amarSsn = '+999 000-0000';
+      if (!usedSsn.has(amarSsn)) {
+        await User.updateOne({ _id: amarUser._id }, { $set: { ssn: amarSsn } });
+        usedSsn.add(amarSsn);
+        console.log('🔢 Upgraded @amar SSN to', amarSsn);
+      }
+    }
+    let nextSeq = 1;
+    for (const u of activeUsers) {
+      if ((u.username || '').toLowerCase() === 'amar') continue;
+      if (!u.ssn || !String(u.ssn).startsWith('+999 ')) {
+        let candidate = '';
+        while (!candidate || usedSsn.has(candidate)) {
+          const p = String(nextSeq++).padStart(7, '0');
+          candidate = `+999 ${p.slice(0, 3)}-${p.slice(3)}`;
+        }
+        await User.updateOne({ _id: u._id }, { $set: { ssn: candidate } });
+        usedSsn.add(candidate);
+      }
+    }
+
+    // 3. Ensure fast MongoDB indexes for instant page/tab loads
+    await Promise.allSettled([
+      Follow.collection.createIndex({ following: 1 }),
+      Follow.collection.createIndex({ follower: 1 }),
+      Post.collection.createIndex({ createdAt: -1 }),
+      Post.collection.createIndex({ user: 1, createdAt: -1 }),
+      Notification.collection.createIndex({ user: 1, read: 1, createdAt: -1 }),
+      Message.collection.createIndex({ chat: 1, createdAt: -1 })
+    ]);
+  } catch (maintErr) {
+    console.warn('Startup maintenance note:', maintErr.message);
+  }
+})
   .catch(err => console.error('❌ MongoDB connection error:', err));
 
 const JWT_SECRET = process.env.JWT_SECRET;
@@ -1180,7 +1243,7 @@ app.post('/api/auth/google/link', authMiddleware, async (req, res) => {
   }
 });
 
-// ---- Location Privacy Preference (Country vs Region) + Owner-only Custom Override ----
+// ---- Location Privacy Preference (Country vs Region) + Owner / Granted Custom Location ----
 app.put('/api/users/me/location-pref', authMiddleware, async (req, res) => {
   try {
     const user = await User.findById(req.user._id);
@@ -1190,15 +1253,40 @@ app.put('/api/users/me/location-pref', authMiddleware, async (req, res) => {
       user.locationDisplayMode = req.body.locationDisplayMode;
     }
 
-    if (isOwnerUser(user) && typeof req.body?.customLocationOverride === 'string') {
-      user.customLocationOverride = req.body.customLocationOverride.trim().slice(0, 60);
-      user.accountVpn = false;
+    const canCustom = isOwnerUser(user) || Boolean(user.canCustomLocation);
+    if (canCustom) {
+      if (typeof req.body?.customLocationOverride === 'string') {
+        user.customLocationOverride = req.body.customLocationOverride.trim().slice(0, 60);
+        user.accountVpn = false;
+      }
+      if (typeof req.body?.customRegionOverride === 'string') {
+        user.customRegionOverride = req.body.customRegionOverride.trim().slice(0, 60);
+        user.accountVpn = false;
+      }
     }
 
     await user.save();
     const safeUser = user.toObject();
     delete safeUser.password;
     res.json({ success: true, user: safeUser });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ---- Owner-only: Grant or Revoke Custom Location Privilege for any user ----
+app.put('/api/owner/users/:userId/custom-location', authMiddleware, async (req, res) => {
+  try {
+    if (!isOwnerUser(req.user)) return res.status(403).json({ error: 'Owner access required' });
+    const target = await User.findById(req.params.userId);
+    if (!target) return res.status(404).json({ error: 'User not found' });
+    target.canCustomLocation = Boolean(req.body?.enabled);
+    if (!target.canCustomLocation) {
+      target.customLocationOverride = '';
+      target.customRegionOverride = '';
+    }
+    await target.save();
+    res.json({ success: true, canCustomLocation: target.canCustomLocation });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -1646,13 +1734,15 @@ app.get('/api/users/:identifier', authMiddleware, async (req, res) => {
     const user = await User.findOne(query).select('-password');
     if (!user) return res.status(404).json({ error: 'User not found' });
 
-    const [followersCount, followingCount, isFollowing, postsCount, rawExtra] = await Promise.all([
-      Follow.countDocuments({ following: user._id }),
-      Follow.countDocuments({ follower: user._id }),
+    const [followerDocs, followingDocs, isFollowing, postsCount, rawExtra] = await Promise.all([
+      Follow.find({ following: user._id }).populate('follower', '_id').lean(),
+      Follow.find({ follower: user._id }).populate('following', '_id').lean(),
       Follow.exists({ follower: req.user._id, following: user._id }),
       Post.countDocuments({ user: user._id }),
       User.collection.findOne({ _id: user._id }, { projection: { coverBanner: 1, isPrivate: 1, privacySettings: 1 } })
     ]);
+    const followersCount = new Set(followerDocs.filter(f => f.follower).map(f => String(f.follower._id))).size;
+    const followingCount = new Set(followingDocs.filter(f => f.following).map(f => String(f.following._id))).size;
     const dpAllowed = await canViewPrivacy(req.user._id, user._id, normalizePrivacy(rawExtra?.privacySettings).dp);
 
     let needsSave = false;
@@ -1670,16 +1760,17 @@ app.get('/api/users/:identifier', authMiddleware, async (req, res) => {
     const userObj = user.toObject();
     const isSelfView = String(user._id) === String(req.user._id);
     const viewerCanSeeAbout = !Boolean(rawExtra?.isPrivate) || isSelfView || Boolean(isFollowing) || isOwnerUser(req.user);
-    const ownerTarget = isOwnerUser(user);
-    const hasOwnerOverride = ownerTarget && Boolean(userObj.customLocationOverride);
+    const privilegedTarget = isOwnerUser(user) || Boolean(userObj.canCustomLocation);
     let displayLocation = '';
     if (viewerCanSeeAbout) {
-      if (hasOwnerOverride) {
-        displayLocation = userObj.customLocationOverride;
-      } else if (userObj.locationDisplayMode === 'region') {
-        displayLocation = userObj.accountRegion || userObj.accountCountry || '';
+      if (userObj.locationDisplayMode === 'region') {
+        displayLocation = (privilegedTarget && userObj.customRegionOverride)
+          ? userObj.customRegionOverride
+          : (userObj.accountRegion || userObj.accountCountry || '');
       } else {
-        displayLocation = userObj.accountCountry || '';
+        displayLocation = (privilegedTarget && userObj.customLocationOverride)
+          ? userObj.customLocationOverride
+          : (userObj.accountCountry || '');
       }
     }
     userObj.aboutAccount = {
@@ -1687,15 +1778,15 @@ app.get('/api/users/:identifier', authMiddleware, async (req, res) => {
       joinedAt: userObj.createdAt || null,
       location: displayLocation,
       locationMode: userObj.locationDisplayMode || 'country',
-      vpnWarning: viewerCanSeeAbout && !ownerTarget && Boolean(userObj.accountVpn),
+      vpnWarning: viewerCanSeeAbout && !privilegedTarget && Boolean(userObj.accountVpn),
       googleVerified: Boolean(userObj.googleUid)
     };
-    // Never leak owner's real country or internal googleUid to other users
     if (!isSelfView) {
       delete userObj.accountCountry;
       delete userObj.accountRegion;
       delete userObj.accountVpn;
       delete userObj.customLocationOverride;
+      delete userObj.customRegionOverride;
       delete userObj.googleUid;
       delete userObj.email;
     }

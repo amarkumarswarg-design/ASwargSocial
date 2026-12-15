@@ -1532,7 +1532,19 @@ function bindStaticListeners() {
 }
 
 // ========== View Switcher ==========
+window._swargViewCache = window._swargViewCache || {};
+function saveCurrentViewCache() {
+  try {
+    const area = document.getElementById('content-area');
+    if (area && currentView && !activeChat && area.innerHTML && !area.querySelector('.skeleton-card')) {
+      const key = currentView === 'profile' ? `profile:${window._lastViewedProfileId || currentUser?._id}` : currentView;
+      window._swargViewCache[key] = area.innerHTML;
+    }
+  } catch {}
+}
+
 function switchView(view) {
+  saveCurrentViewCache();
   if (activeChat) closeActiveChat(true);
   currentView = view;
   document.querySelectorAll('.nav-item').forEach(btn => {
@@ -1542,7 +1554,14 @@ function switchView(view) {
   if (fab) {
     fab.classList.toggle('hidden', view === 'chats' || view === 'notifications');
   }
-  if (view === 'feed') loadFeed(true);
+  const area = document.getElementById('content-area');
+  const cacheKey = view === 'profile' ? `profile:${currentUser?._id}` : view;
+  const cachedHtml = window._swargViewCache[cacheKey];
+  if (area && cachedHtml) {
+    area.innerHTML = cachedHtml;
+  }
+
+  if (view === 'feed') loadFeed(true, Boolean(cachedHtml));
   else if (view === 'search') loadSearchView();
   else if (view === 'notifications') loadNotifications(true);
   else if (view === 'chats') loadChatsView();
@@ -1580,12 +1599,14 @@ function clearTagFilter() {
   loadFeed(true);
 }
 
-async function loadFeed(reset = true) {
+async function loadFeed(reset = true, silent = false) {
   const area = document.getElementById('content-area');
   if (reset) {
     feedPage = 1;
     feedHasMore = true;
-    area.innerHTML = `<div id="stories-container"></div><div id="tag-filter-container"></div><div id="posts-container">${renderSkeletons(3)}</div><div id="load-more-container"></div>`;
+    if (!silent || !document.getElementById('posts-container')) {
+      area.innerHTML = `<div id="stories-container"></div><div id="tag-filter-container"></div><div id="posts-container">${renderSkeletons(3)}</div><div id="load-more-container"></div>`;
+    }
   }
 
   try {
@@ -2380,6 +2401,7 @@ async function openProfileByUsername(username) {
 }
 
 async function loadProfile(identifier) {
+  window._lastViewedProfileId = identifier;
   const area = document.getElementById('content-area');
   area.innerHTML = renderSkeletons(2);
   try {
@@ -2431,6 +2453,9 @@ async function loadProfile(identifier) {
       <div class="owner-quick-bar">
         <button type="button" class="btn-secondary" style="padding:7px 14px;font-size:0.8rem;" onclick="ownerToggleVerify('${user._id}', ${!user.verified}, true)">
           <i class="fas fa-check-circle" style="color:#0095F6;"></i> ${user.verified ? 'Remove Blue Tick' : 'Give Blue Tick'}
+        </button>
+        <button type="button" class="btn-secondary" style="padding:7px 14px;font-size:0.8rem;" onclick="ownerToggleCustomLocation('${user._id}', ${!user.canCustomLocation})">
+          <i class="fas fa-globe" style="color:#4ade80;"></i> ${user.canCustomLocation ? 'Revoke Custom Country' : 'Allow Custom Country'}
         </button>
         <button type="button" class="btn-danger" style="width:auto;padding:7px 14px;font-size:0.8rem;" onclick="ownerDeleteUser('${user._id}', '${escapeHtml(user.username)}', true)">
           <i class="fas fa-user-slash"></i> Delete Account
@@ -4045,8 +4070,15 @@ window.onNativeCallAnswer = function() {
 };
 
 // Smart Live Refresh (Never kicks user from inside a Chat back to Home!)
+window.swargCanPullRefresh = function() {
+  if (document.querySelector('.modal.active')) return false;
+  if (document.getElementById('google-username-modal') || document.getElementById('about-account-modal') || document.getElementById('custom-loc-picker-modal')) return false;
+  return window.scrollY <= 2;
+};
+
 window.swargSoftRefresh = async function() {
   try {
+    if (document.querySelector('.modal.active')) return true;
     if (typeof activeChat !== 'undefined' && activeChat) {
       if (activeChat.type === 'private' && activeChat.user && typeof openPrivateChat === 'function') {
         await openPrivateChat(activeChat.user, activeChat.chatId || null);
@@ -4057,12 +4089,15 @@ window.swargSoftRefresh = async function() {
         return true;
       }
     }
-    const chatsTabActive = document.querySelector('.nav-btn[data-view="chats"].active');
-    if (chatsTabActive && typeof loadChatsList === 'function') {
-      await loadChatsList();
-      return true;
-    }
-    if (typeof loadFeed === 'function') {
+    if (currentView === 'chats' && typeof loadChatsView === 'function') {
+      await loadChatsView();
+    } else if (currentView === 'profile' && typeof loadProfile === 'function') {
+      await loadProfile(window._lastViewedProfileId || currentUser?._id);
+    } else if (currentView === 'notifications' && typeof loadNotifications === 'function') {
+      await loadNotifications(true);
+    } else if (currentView === 'search' && typeof loadSearchView === 'function') {
+      await loadSearchView();
+    } else if (typeof loadFeed === 'function') {
       await loadFeed(true);
     }
   } catch {}
@@ -4133,25 +4168,33 @@ function openAboutAccountModal() {
 
 function refreshSettingsExtraUI() {
   if (!currentUser) return;
-  const gLabel = document.getElementById('settings-google-link-label');
-  if (gLabel) {
+  const gTitle = document.getElementById('settings-google-title');
+  const gSub = document.getElementById('settings-google-sub');
+  const gPill = document.getElementById('settings-google-pill');
+  if (gTitle && gSub && gPill) {
     if (currentUser.googleUid) {
-      gLabel.innerHTML = `Google Verified <span style="color:#4ade80;font-size:0.8rem;">✓ (${escapeHtml(currentUser.email || 'Linked')})</span>`;
+      gTitle.textContent = 'Google Verified';
+      gSub.textContent = currentUser.email || 'Connected';
+      gPill.textContent = 'Verified ✓';
+      gPill.classList.add('active-green');
     } else {
-      gLabel.textContent = 'Link Google Account';
+      gTitle.textContent = 'Link Google Account';
+      gSub.textContent = '1-tap login & verified badge';
+      gPill.textContent = 'Link';
+      gPill.classList.remove('active-green');
     }
   }
-  const locLabel = document.getElementById('settings-location-mode-label');
-  if (locLabel) {
-    locLabel.textContent = (currentUser.locationDisplayMode === 'region') ? 'Region Only' : 'Exact Country';
-  }
-  const ownerLocItem = document.getElementById('settings-owner-location-item');
-  if (ownerLocItem) {
-    ownerLocItem.classList.toggle('hidden', !isOwner());
+  const mode = (currentUser.locationDisplayMode === 'region') ? 'region' : 'country';
+  document.getElementById('loc-btn-country')?.classList.toggle('active', mode === 'country');
+  document.getElementById('loc-btn-region')?.classList.toggle('active', mode === 'region');
+
+  // Notify Native APK whether pull-to-refresh should be allowed (blocked when modals are open!)
+  if (window.SwargNative && typeof window.SwargNative.setPullRefreshEnabled === 'function') {
+    window.SwargNative.setPullRefreshEnabled(!Boolean(document.querySelector('.modal.active')));
   }
 }
 
-setInterval(refreshSettingsExtraUI, 2500);
+setInterval(refreshSettingsExtraUI, 600);
 
 window._swargGoogleLinkMode = false;
 
@@ -4208,72 +4251,95 @@ async function fallbackPopupLinkGoogle() {
   }
 }
 
-async function toggleLocationDisplayMode() {
+function hasCustomLocationPrivilege() {
+  return isOwner() || Boolean(currentUser?.canCustomLocation);
+}
+
+async function selectLocationMode(mode) {
   if (!currentUser) return;
-  const next = (currentUser.locationDisplayMode === 'region') ? 'country' : 'region';
+  if (hasCustomLocationPrivilege()) {
+    openCustomLocationPicker(mode);
+    return;
+  }
   try {
     const data = await apiFetch('/api/users/me/location-pref', {
       method: 'PUT',
-      body: JSON.stringify({ locationDisplayMode: next })
+      body: JSON.stringify({ locationDisplayMode: mode })
     });
     if (data?.user) {
       currentUser = { ...currentUser, ...data.user };
       localStorage.setItem('swarg_user', JSON.stringify(currentUser));
       refreshSettingsExtraUI();
-      showToast(next === 'region' ? 'Profile will show Region only (e.g. South Asia)' : 'Profile will show Exact Country', 'success');
+      showToast(mode === 'region' ? 'Profile now shows Region only' : 'Profile now shows Exact Country', 'success');
     }
   } catch (err) {
     showToast(err?.message || 'Update failed', 'error');
   }
 }
 
-function openOwnerLocationModal() {
-  if (!isOwner()) return;
-  document.getElementById('settings-modal')?.classList.remove('active');
-  let existing = document.getElementById('owner-loc-modal');
+function openCustomLocationPicker(mode) {
+  let existing = document.getElementById('custom-loc-picker-modal');
   if (existing) existing.remove();
-  const presets = [
-    '', 'India', 'United States', 'United Kingdom', 'Japan', 'Switzerland', 'United Arab Emirates',
-    'Singapore', 'Canada', 'Germany', 'France', 'Australia',
-    'South Asia', 'North America', 'Europe', 'East Asia', 'Middle East', 'Global'
-  ];
-  const cur = currentUser?.customLocationOverride || '';
-  const opts = presets.map(p => `<option value="${escapeHtml(p)}" ${cur === p ? 'selected' : ''}>${p ? escapeHtml(p) : 'Auto (Detect Real Country)'}</option>`).join('');
+  const isRegion = mode === 'region';
+  const presets = isRegion
+    ? ['South Asia', 'North America', 'Europe', 'East Asia', 'Southeast Asia', 'Middle East', 'South America', 'Africa', 'Oceania', 'Global']
+    : ['India', 'United States', 'United Kingdom', 'Japan', 'Switzerland', 'United Arab Emirates', 'Singapore', 'Canada', 'Germany', 'France', 'Australia', 'South Korea'];
+  const cur = isRegion ? (currentUser?.customRegionOverride || '') : (currentUser?.customLocationOverride || '');
+  const opts = ['<option value="">Auto (Use Real Detected)</option>'].concat(
+    presets.map(p => `<option value="${escapeHtml(p)}" ${cur === p ? 'selected' : ''}>${escapeHtml(p)}</option>`)
+  ).join('');
 
   const wrap = document.createElement('div');
-  wrap.id = 'owner-loc-modal';
+  wrap.id = 'custom-loc-picker-modal';
   wrap.style.cssText = 'position:fixed;inset:0;z-index:9999;background:rgba(5,8,20,0.82);backdrop-filter:blur(8px);display:flex;align-items:center;justify-content:center;padding:18px;';
   wrap.innerHTML = `
-    <div style="width:100%;max-width:380px;background:var(--bg-card,#111827);border:1px solid rgba(250,204,21,0.35);border-radius:18px;padding:22px;">
-      <h3 style="margin:0 0 6px;font-size:1.1rem;color:#facc15;"><i class="fas fa-crown"></i> Owner Location Control</h3>
-      <p style="margin:0 0 14px;font-size:0.82rem;color:#9ca3af;">Choose any country or continent to display on @amar (zero VPN warning).</p>
-      <select id="owner-loc-select" style="width:100%;padding:11px;border-radius:10px;border:1px solid rgba(255,255,255,0.16);background:#1f2937;color:#fff;margin-bottom:10px;font-size:0.92rem;">${opts}</select>
-      <input id="owner-loc-custom" type="text" placeholder="Or type any custom country/continent..." value="${escapeHtml(cur)}" maxlength="60" style="width:100%;padding:11px;border-radius:10px;border:1px solid rgba(255,255,255,0.16);background:rgba(255,255,255,0.06);color:#fff;margin-bottom:14px;font-size:0.92rem;box-sizing:border-box;">
+    <div style="width:100%;max-width:370px;background:var(--bg-card,#111827);border:1px solid rgba(255,255,255,0.14);border-radius:18px;padding:20px;">
+      <h3 style="margin:0 0 6px;font-size:1.08rem;color:#fff;">${isRegion ? 'Choose Region' : 'Choose Country'}</h3>
+      <p style="margin:0 0 14px;font-size:0.82rem;color:#9ca3af;">Select what appears on your profile (no VPN warning).</p>
+      <select id="cloc-select" style="width:100%;padding:11px;border-radius:11px;border:1px solid rgba(255,255,255,0.16);background:#1f2937;color:#fff;margin-bottom:10px;font-size:0.92rem;">${opts}</select>
+      <input id="cloc-input" type="text" placeholder="Or type any ${isRegion ? 'region' : 'country'}..." value="${escapeHtml(cur)}" maxlength="60" style="width:100%;padding:11px;border-radius:11px;border:1px solid rgba(255,255,255,0.16);background:rgba(255,255,255,0.06);color:#fff;margin-bottom:14px;font-size:0.92rem;box-sizing:border-box;">
       <div style="display:flex;gap:10px;">
-        <button type="button" onclick="document.getElementById('owner-loc-modal').remove()" style="flex:1;padding:10px;border-radius:10px;border:1px solid rgba(255,255,255,0.16);background:transparent;color:#d1d5db;cursor:pointer;">Cancel</button>
-        <button type="button" id="owner-loc-save" style="flex:2;padding:10px;border-radius:10px;border:none;background:linear-gradient(135deg,#eab308,#f59e0b);color:#111827;font-weight:700;cursor:pointer;">Save Display Location</button>
+        <button type="button" onclick="document.getElementById('custom-loc-picker-modal').remove()" style="flex:1;padding:10px;border-radius:10px;border:1px solid rgba(255,255,255,0.16);background:transparent;color:#d1d5db;cursor:pointer;">Cancel</button>
+        <button type="button" id="cloc-save" style="flex:2;padding:10px;border-radius:10px;border:none;background:linear-gradient(135deg,#6366f1,#8b5cf6);color:#fff;font-weight:600;cursor:pointer;">Save</button>
       </div>
     </div>
   `;
   document.body.appendChild(wrap);
-  const sel = wrap.querySelector('#owner-loc-select');
-  const inp = wrap.querySelector('#owner-loc-custom');
+  const sel = wrap.querySelector('#cloc-select');
+  const inp = wrap.querySelector('#cloc-input');
   sel.onchange = () => { inp.value = sel.value; };
-  wrap.querySelector('#owner-loc-save').onclick = async () => {
+  wrap.querySelector('#cloc-save').onclick = async () => {
     try {
       const val = String(inp.value || '').trim();
+      const body = { locationDisplayMode: mode };
+      if (isRegion) body.customRegionOverride = val;
+      else body.customLocationOverride = val;
       const data = await apiFetch('/api/users/me/location-pref', {
         method: 'PUT',
-        body: JSON.stringify({ customLocationOverride: val })
+        body: JSON.stringify(body)
       });
       if (data?.user) {
         currentUser = { ...currentUser, ...data.user };
         localStorage.setItem('swarg_user', JSON.stringify(currentUser));
-        showToast(val ? `Now displaying: ${val} (Owner Stealth)` : 'Reset to Auto country', 'success');
+        refreshSettingsExtraUI();
+        showToast(val ? `Now showing ${val}` : `Showing real ${isRegion ? 'Region' : 'Country'}`, 'success');
       }
       wrap.remove();
     } catch (err) {
       showToast(err?.message || 'Save failed', 'error');
     }
   };
+}
+
+async function ownerToggleCustomLocation(userId, enable) {
+  try {
+    const res = await apiFetch(`/api/owner/users/${userId}/custom-location`, {
+      method: 'PUT',
+      body: JSON.stringify({ enabled: enable })
+    });
+    showToast(res.canCustomLocation ? 'Custom Country/Region granted!' : 'Custom Country/Region revoked', 'success');
+    loadProfile(userId);
+  } catch (err) {
+    showToast(err?.message || 'Failed', 'error');
+  }
 }

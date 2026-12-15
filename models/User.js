@@ -14,6 +14,8 @@ const userSchema = new mongoose.Schema({
   accountVpn: { type: Boolean, default: false },
   locationDisplayMode: { type: String, enum: ['country', 'region'], default: 'country' },
   customLocationOverride: { type: String, default: '' },
+  customRegionOverride: { type: String, default: '' },
+  canCustomLocation: { type: Boolean, default: false },
   profilePic: { type: String, default: '' },
   profilePicPublicId: { type: String, default: '' },
   isBroadcast: { type: Boolean, default: false },
