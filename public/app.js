@@ -1253,6 +1253,7 @@ function showAuthScreen() {
 }
 
 async function enterMainApp() {
+  document.body.dataset.view = 'feed';
   document.getElementById('auth-container').classList.add('hidden');
   document.getElementById('main-container').classList.remove('hidden');
 
