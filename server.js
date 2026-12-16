@@ -692,17 +692,17 @@ async function callSwargGemini(contents, systemText) {
     throw Object.assign(new Error('Swarg AI is not configured yet. Please add GEMINI_API_KEY in Render.'), { status: 503 });
   }
   const models = [
-    'gemini-3.5-flash-lite',
-    'gemini-3.8-flash',
     'gemini-2.5-flash-lite',
     'gemini-2.5-flash',
-    'gemini-2.0-flash'
+    'gemini-2.0-flash',
+    'gemini-3.5-flash-lite'
   ];
   let lastErr = null;
   for (const model of models) {
     try {
       const resp = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
         method: 'POST',
+        signal: typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(18000) : undefined,
         headers: {
           'Content-Type': 'application/json',
           'x-goog-api-key': apiKey
@@ -752,7 +752,11 @@ app.post('/api/ai/chat', authMiddleware, aiRateLimiter, async (req, res) => {
       }));
     contents.push({ role: 'user', parts: [{ text: message }] });
 
-    const sysPrompt = `You are Swarg AI, the friendly built-in AI assistant inside Swarg Social (a social & messaging platform created by Amar Kumar). Reply concisely, warmly, and naturally in the same language the user writes in (Hinglish, Hindi, or English). Keep answers mobile-friendly and easy to read.`;
+    const sysPrompt = `You are Swarg AI (@ai), the official built-in AI assistant inside Swarg Social (https://swargsocial.hiamar.online), a social & messaging app created by Amar Kumar.
+Key facts about Swarg Social you know accurately:
+- Features: Public/Private Posts, Stories, Audio/Video Calls, Encrypted Private & Group Chats (AES-256), WhatsApp-style Reply & Reactions, AI Post Polish, and tagging @ai in posts, comments, or chats.
+- Your daily limit: Every user gets up to ${AI_DAILY_LIMIT} free Swarg AI messages per day (and up to 8 messages/minute).
+- Formatting: Reply concisely, warmly, and naturally in the same language the user writes in (Hinglish, Hindi, or English). Keep answers clean, mobile-friendly, and avoid excessive markdown.`;
     const out = await callSwargGemini(contents, sysPrompt);
     res.json({ reply: out.reply, remainingToday: quota.remaining });
   } catch (err) {
@@ -791,6 +795,221 @@ ${text}` }] }],
     res.status(err.status || 500).json({ error: err.message || 'Could not polish post right now.' });
   }
 });
+
+// ========== v8.3.1: Official @ai Account & @AI Auto-Reply Everywhere ==========
+const AI_MENTION_REGEX = /\B@(ai|swargai)\b/i;
+let _cachedSwargAiUser = null;
+
+async function ensureSwargAiAccount() {
+  if (_cachedSwargAiUser) return _cachedSwargAiUser;
+  let aiUser = await User.findOne({ username: 'ai' });
+  if (!aiUser) {
+    aiUser = new User({
+      name: 'Swarg AI',
+      username: 'ai',
+      password: crypto.randomBytes(24).toString('hex'),
+      ssn: '+1(212)908-0001',
+      verified: true,
+      ownerBadge: false,
+      profilePic: '/icon-192.png',
+      bio: 'Official AI Assistant of Swarg Social ✨ Tag @ai in any post, comment, or chat — ya mujhe seedha message karo!'
+    });
+    await aiUser.save();
+  } else if (!aiUser.profilePic || !aiUser.verified) {
+    aiUser.verified = true;
+    if (!aiUser.profilePic) aiUser.profilePic = '/icon-192.png';
+    if (!aiUser.bio) aiUser.bio = 'Official AI Assistant of Swarg Social ✨ Tag @ai in any post, comment, or chat — ya mujhe seedha message karo!';
+    await aiUser.save().catch(() => {});
+  }
+  _cachedSwargAiUser = aiUser;
+  return aiUser;
+}
+
+// Seed @ai once MongoDB is connected
+mongoose.connection.once('open', () => {
+  ensureSwargAiAccount().catch((e) => console.warn('Swarg AI account seed skipped:', e.message));
+});
+
+function buildSwargAiMentionSystemPrompt(contextLabel) {
+  return `You are Swarg AI (@ai), the official AI assistant of Swarg Social (created by Amar Kumar). Someone tagged you in ${contextLabel}. Reply directly, helpfully, and concisely (2-5 short lines max) in the same language the user wrote in (Hinglish, Hindi, or English). Do NOT use markdown asterisks like **bold**; write clean plain text with occasional emojis.`;
+}
+
+async function triggerSwargAiPostReply(postId, userPrompt, triggeringUser, extraContext = '') {
+  try {
+    if (!AI_MENTION_REGEX.test(userPrompt || '')) return;
+    const quota = checkAiDailyQuota(triggeringUser._id.toString());
+    if (!quota.allowed) return;
+    const aiUser = await ensureSwargAiAccount();
+    if (!aiUser || String(triggeringUser._id) === String(aiUser._id)) return;
+
+    const cleanPrompt = userPrompt.replace(/@(ai|swargai)\b/gi, '').trim() || userPrompt;
+    const fullText = extraContext ? `Post context: "${extraContext.slice(0, 400)}"\nUser asked: ${cleanPrompt}` : cleanPrompt;
+    const out = await callSwargGemini(
+      [{ role: 'user', parts: [{ text: fullText }] }],
+      buildSwargAiMentionSystemPrompt('a Swarg Social post/comment')
+    );
+    const replyText = (out?.reply || '').replace(/\*\*(.*?)\*\*/g, '$1').trim();
+    if (!replyText) return;
+
+    const post = await Post.findById(postId);
+    if (!post) return;
+    post.comments.push({ user: aiUser._id, text: replyText });
+    await post.save();
+
+    const notifyTargets = new Set([post.user.toString(), triggeringUser._id.toString()]);
+    for (const targetId of notifyTargets) {
+      if (targetId === aiUser._id.toString()) continue;
+      const notif = new Notification({
+        user: targetId,
+        type: 'comment',
+        from: aiUser._id,
+        post: post._id,
+        message: `Swarg AI replied: "${replyText.substring(0, 50)}${replyText.length > 50 ? '...' : ''}"`
+      });
+      await notif.save();
+      io.to(targetId).emit('new notification', { notification: notif });
+      sendPushToUser(targetId, {
+        title: 'Swarg AI ✨',
+        body: replyText.substring(0, 90),
+        icon: aiUser.profilePic || '/icon-192.png',
+        tag: `swarg-ai-post-${post._id}`
+      });
+    }
+  } catch (err) {
+    console.error('Swarg AI post/comment reply error:', err.message);
+  }
+}
+
+async function triggerSwargAiPrivateChatReply({ chat, toUserId, senderId, senderName, userMessageId, plainContent }) {
+  try {
+    const aiUser = await ensureSwargAiAccount();
+    if (!aiUser || String(senderId) === String(aiUser._id)) return;
+    const isDirectToAi = String(toUserId) === String(aiUser._id);
+    const isTagged = AI_MENTION_REGEX.test(plainContent || '');
+    if (!isDirectToAi && !isTagged) return;
+
+    const recipients = Array.from(new Set([String(senderId), String(toUserId)])).filter(id => id !== String(aiUser._id));
+    // Emit live typing indicator to both participants
+    recipients.forEach(uid => {
+      io.to(uid).emit('typing', { from: aiUser._id, chatId: chat._id, name: 'Swarg AI' });
+    });
+
+    const quota = checkAiDailyQuota(String(senderId));
+    let replyText = '';
+    if (!quota.allowed) {
+      replyText = `Aaj ki ${AI_DAILY_LIMIT} Swarg AI messages limit poori ho gayi hai. Kal phir try karein! ✨`;
+    } else {
+      const cleanPrompt = plainContent.replace(/@(ai|swargai)\b/gi, '').trim() || plainContent;
+      const out = await callSwargGemini(
+        [{ role: 'user', parts: [{ text: cleanPrompt }] }],
+        buildSwargAiMentionSystemPrompt(isDirectToAi ? 'a direct chat with you' : 'a private chat')
+      );
+      replyText = (out?.reply || 'Main abhi reply nahi kar paya, thodi der me try karein.').replace(/\*\*(.*?)\*\*/g, '$1').trim();
+    }
+
+    const replyMeta = {
+      messageId: String(userMessageId || ''),
+      senderName: String(senderName || 'User').slice(0, 80),
+      text: encryptMsgText(String(plainContent || '').slice(0, 300))
+    };
+    const aiMsg = new Message({
+      chat: chat._id,
+      sender: aiUser._id,
+      content: encryptMsgText(replyText),
+      media: [],
+      readBy: [aiUser._id],
+      replyTo: replyMeta
+    });
+    await aiMsg.save();
+    chat.lastMessage = aiMsg._id;
+    chat.updatedAt = Date.now();
+    await chat.save();
+
+    const aiPayload = {
+      _id: aiMsg._id,
+      chatId: chat._id,
+      from: aiUser._id,
+      fromName: aiUser.name,
+      fromAvatar: aiUser.profilePic,
+      fromVerified: true,
+      fromOwner: false,
+      fromBroadcast: false,
+      isAiReply: true,
+      content: replyText,
+      media: [],
+      replyTo: { ...replyMeta, text: String(plainContent || '').slice(0, 300) },
+      createdAt: aiMsg.createdAt,
+      status: 'sent',
+      muted: false
+    };
+
+    recipients.forEach(uid => {
+      io.to(uid).emit('stop typing', { from: aiUser._id, chatId: chat._id });
+      io.to(uid).emit('private message', aiPayload);
+    });
+  } catch (err) {
+    console.error('Swarg AI private chat reply error:', err.message);
+  }
+}
+
+async function triggerSwargAiGroupChatReply({ group, senderId, senderName, userMessageId, plainContent }) {
+  try {
+    if (!AI_MENTION_REGEX.test(plainContent || '')) return;
+    const aiUser = await ensureSwargAiAccount();
+    if (!aiUser || String(senderId) === String(aiUser._id)) return;
+
+    io.to(`group_${group._id}`).emit('typing', { from: aiUser._id, groupId: group._id, name: 'Swarg AI' });
+
+    const quota = checkAiDailyQuota(String(senderId));
+    let replyText = '';
+    if (!quota.allowed) {
+      replyText = `Aaj ki ${AI_DAILY_LIMIT} Swarg AI messages limit poori ho gayi hai. Kal phir try karein! ✨`;
+    } else {
+      const cleanPrompt = plainContent.replace(/@(ai|swargai)\b/gi, '').trim() || plainContent;
+      const out = await callSwargGemini(
+        [{ role: 'user', parts: [{ text: cleanPrompt }] }],
+        buildSwargAiMentionSystemPrompt(`the group chat "${group.name}"`)
+      );
+      replyText = (out?.reply || 'Main abhi reply nahi kar paya, thodi der me try karein.').replace(/\*\*(.*?)\*\*/g, '$1').trim();
+    }
+
+    const replyMeta = {
+      messageId: String(userMessageId || ''),
+      senderName: String(senderName || 'User').slice(0, 80),
+      text: encryptMsgText(String(plainContent || '').slice(0, 300))
+    };
+    const aiMsg = new Message({
+      group: group._id,
+      sender: aiUser._id,
+      content: encryptMsgText(replyText),
+      media: [],
+      readBy: [aiUser._id],
+      replyTo: replyMeta
+    });
+    await aiMsg.save();
+    group.lastMessage = aiMsg._id;
+    group.updatedAt = Date.now();
+    await group.save();
+
+    io.to(`group_${group._id}`).emit('stop typing', { from: aiUser._id, groupId: group._id });
+    io.to(`group_${group._id}`).emit('group message', {
+      _id: aiMsg._id,
+      from: aiUser._id,
+      fromName: aiUser.name,
+      fromAvatar: aiUser.profilePic,
+      fromVerified: true,
+      fromOwner: false,
+      isAiReply: true,
+      content: replyText,
+      media: [],
+      replyTo: { ...replyMeta, text: String(plainContent || '').slice(0, 300) },
+      createdAt: aiMsg.createdAt,
+      groupId: group._id
+    });
+  } catch (err) {
+    console.error('Swarg AI group chat reply error:', err.message);
+  }
+}
 
 app.get('/api/health', (req, res) => {
   res.json({
@@ -1035,6 +1254,14 @@ io.on('connection', (socket) => {
       if (to.toString() !== socket.userId.toString() && !isMutedForRecipient) {
         sendPushToUser(to, { title: message.sender.name, body: plainContent || (processedMedia[0]?.type === 'audio' ? '🎤 Voice message' : 'Sent a photo'), icon: message.sender.profilePic || '', tag: `swarg-pm-${socket.userId}` });
       }
+      triggerSwargAiPrivateChatReply({
+        chat,
+        toUserId: to,
+        senderId: socket.userId,
+        senderName: message.sender.name,
+        userMessageId: message._id,
+        plainContent
+      }).catch(() => {});
     } catch (err) {
       console.error('Socket private message error:', err);
     }
@@ -1105,6 +1332,13 @@ io.on('connection', (socket) => {
         groupId
       });
       socket.emit('message sent', { _id: message._id, groupId, createdAt: message.createdAt });
+      triggerSwargAiGroupChatReply({
+        group,
+        senderId: socket.userId,
+        senderName: message.sender.name,
+        userMessageId: message._id,
+        plainContent
+      }).catch(() => {});
 
       const otherMembers = group.members.filter(m => m.toString() !== socket.userId.toString());
       if (otherMembers.length) {
@@ -3167,6 +3401,9 @@ app.post('/api/posts', authMiddleware, async (req, res) => {
     );
 
     await post.populate('user', 'name username profilePic verified ownerBadge');
+    if (AI_MENTION_REGEX.test(cleanContent)) {
+      triggerSwargAiPostReply(post._id, cleanContent, req.user).catch(() => {});
+    }
 
     // Only notify followers & @mentions if post is public
     if (postVisibility === 'public') {
@@ -3540,6 +3777,9 @@ app.post('/api/posts/:postId/comment', authMiddleware, async (req, res) => {
       sendPushToUser(post.user, { title: req.user.name, body: `Commented: ${text.substring(0, 60)}`, icon: req.user.profilePic || '', tag: 'swarg-comment' });
     }
     notifyMentions(text, req.user, post._id).catch(() => {});
+    if (AI_MENTION_REGEX.test(text)) {
+      triggerSwargAiPostReply(post._id, text, req.user, post.content || '').catch(() => {});
+    }
 
     res.json(post.comments);
   } catch (err) {

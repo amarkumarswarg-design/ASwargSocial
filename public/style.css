@@ -2634,3 +2634,5 @@ body.theme-light .wa-react-bar {
   0%, 80%, 100% { opacity: 0.3; transform: scale(0.8); }
   40% { opacity: 1; transform: scale(1.15); }
 }
+
+.swarg-ai-overlay, #swarg-ai-messages { overscroll-behavior: contain; touch-action: pan-y; }
