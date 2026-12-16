@@ -1001,6 +1001,7 @@ function connectSocket() {
         sender: { _id: msg.from, name: msg.fromName, profilePic: msg.fromAvatar, verified: msg.fromVerified, ownerBadge: msg.fromOwner },
         content: msg.content,
         media: msg.media || [],
+        replyTo: msg.replyTo,
         createdAt: msg.createdAt,
         readBy: [msg.from, currentUser._id]
       });
@@ -1036,6 +1037,7 @@ function connectSocket() {
         sender: { _id: msg.from, name: msg.fromName, profilePic: msg.fromAvatar, verified: msg.fromVerified, ownerBadge: msg.fromOwner },
         content: msg.content,
         media: msg.media || [],
+        replyTo: msg.replyTo,
         createdAt: msg.createdAt
       });
       hideTypingIndicator();
@@ -3001,11 +3003,23 @@ async function loadChatsList() {
     unreadChatCount = chats.reduce((s, c) => s + (c.unreadCount || 0), 0);
     updateBadgeEl('chat-badge', unreadChatCount);
 
+    const swargAiRowHtml = `
+      <div class="chat-item swarg-ai-chat-row" onclick="openSwargAIChat()">
+        <div class="swarg-ai-avatar"><i class="fas fa-sparkles"></i>✨</div>
+        <div class="chat-info">
+          <div class="chat-name">Swarg AI <span class="swarg-ai-pill">AI</span></div>
+          <div class="chat-last">Ask anything · Hinglish, Hindi &amp; English</div>
+        </div>
+        <div style="display:flex;flex-direction:column;align-items:flex-end;gap:4px;">
+          <div class="chat-time" style="color:#a78bfa;font-weight:600;">24×7</div>
+        </div>
+      </div>
+    `;
     if (!chats.length) {
-      container.innerHTML = '<div class="empty-state">No conversations yet. Search for someone or tap + to start chatting!</div>';
+      container.innerHTML = swargAiRowHtml + '<div class="empty-state" style="margin-top:12px;">No other conversations yet. Search for someone or tap + to start chatting!</div>';
       return;
     }
-    container.innerHTML = chats.filter(c => c.otherUser).map(c => {
+    container.innerHTML = swargAiRowHtml + chats.filter(c => c.otherUser).map(c => {
       const u = c.otherUser;
       const isOnline = onlineUserIds.has(String(u._id));
       const lastText = c.lastMessage?.content || (c.lastMessage?.media?.length ? '📷 Photo' : 'Start chatting');
@@ -3303,6 +3317,13 @@ function renderChatWindowShell({ avatarHtml, titleHtml, subtitleText, subtitleCo
           </div>
         </div>
 
+        <div id="chat-reply-bar" class="chat-reply-bar hidden">
+          <div class="chat-reply-bar-body">
+            <div id="chat-reply-sender" class="chat-reply-sender"></div>
+            <div id="chat-reply-text" class="chat-reply-text"></div>
+          </div>
+          <button type="button" class="btn-icon" onclick="clearChatReply()" aria-label="Cancel reply"><i class="fas fa-times"></i></button>
+        </div>
         <div class="chat-input-area">
           <input type="file" id="chat-media-input" accept="image/*,audio/*,.pdf,.doc,.docx,.txt,.zip" hidden onchange="sendChatImage(event)">
           <input type="text" id="chat-text-input" placeholder="Type a message..." autocomplete="off">
@@ -3496,10 +3517,12 @@ function appendMessageToChat(m, scroll = true) {
     div.dataset.canDeleteAll = (canDelete && !m.deletedForEveryone) ? '1' : '0';
     div.dataset.deletedAll = m.deletedForEveryone ? '1' : '0';
   }
+  div.dataset.senderName = isOwn ? (currentUser?.name || 'You') : (m.sender?.name || activeChat?.name || 'User');
   if (m._pending) div.dataset.pending = 'true';
 
   div.innerHTML = `
     ${activeChat?.type === 'group' && !isOwn ? `<div style="font-size:0.72rem;font-weight:600;color:var(--primary-light);margin-bottom:2px;">${escapeHtml(m.sender?.name || 'Member')}</div>` : ''}
+    ${(!m.deletedForEveryone && m.replyTo && (m.replyTo.text || m.replyTo.senderName)) ? `<div class="msg-reply-quote" onclick="jumpToQuotedMessage('${escapeHtml(m.replyTo.messageId || '')}')"><div class="msg-reply-quote-name">${escapeHtml(m.replyTo.senderName || 'Message')}</div><div class="msg-reply-quote-text">${escapeHtml(m.replyTo.text || 'Media')}</div></div>` : ''}
     ${m.deletedForEveryone
       ? '<div class="msg-deleted-placeholder"><i class="fas fa-ban"></i> This message was deleted</div>'
       : `${m.content ? `<div class="msg-text">${escapeHtml(m.content)}</div>` : ''}${mediaHtml}`
@@ -3560,18 +3583,22 @@ function sendChatMessage() {
   input.value = '';
   stopTypingSignal();
 
+  const replyPayload = window._swargReplyTo ? { ...window._swargReplyTo } : undefined;
+  if (typeof clearChatReply === 'function') clearChatReply();
+
   appendMessageToChat({
     _pending: true,
     sender: currentUser,
     content,
     media: [],
+    replyTo: replyPayload,
     createdAt: new Date().toISOString()
   });
 
   if (activeChat.type === 'private') {
-    socket.emit('private message', { to: activeChat.id, content, media: [] });
+    socket.emit('private message', { to: activeChat.id, content, media: [], replyTo: replyPayload });
   } else {
-    socket.emit('group message', { groupId: activeChat.id, content, media: [] });
+    socket.emit('group message', { groupId: activeChat.id, content, media: [], replyTo: replyPayload });
   }
 }
 
@@ -5079,6 +5106,7 @@ window.openMessageActionSheet = function(msgEl) {
         </div>
       ` : ''}
       <div style="display:flex;flex-direction:column;gap:8px;">
+        ${!isDeletedAll ? `<button type="button" id="wa-reply-msg-btn" class="btn-secondary" style="width:100%;padding:12px;border-radius:12px;font-weight:600;text-align:left;color:#a5b4fc;"><i class="fas fa-reply" style="margin-right:10px;"></i> Reply</button>` : ''}
         ${textContent && !isDeletedAll ? `<button type="button" id="wa-copy-msg-btn" class="btn-secondary" style="width:100%;padding:12px;border-radius:12px;font-weight:600;text-align:left;"><i class="fas fa-copy" style="margin-right:10px;"></i> Copy text</button>` : ''}
         ${canDeleteAll ? `<button type="button" class="btn-secondary" style="width:100%;padding:12px;border-radius:12px;color:#f87171;font-weight:600;text-align:left;" onclick="document.getElementById('msg-action-sheet')?.remove(); execDeleteMessage('${messageId}', 'everyone')"><i class="fas fa-trash-alt" style="margin-right:10px;"></i> Delete for everyone</button>` : ''}
         <button type="button" class="btn-secondary" style="width:100%;padding:12px;border-radius:12px;font-weight:600;text-align:left;" onclick="document.getElementById('msg-action-sheet')?.remove(); execDeleteMessage('${messageId}', 'me')"><i class="fas fa-eye-slash" style="margin-right:10px;"></i> Delete for me</button>
@@ -5087,6 +5115,15 @@ window.openMessageActionSheet = function(msgEl) {
     </div>
   `;
   document.body.appendChild(wrap);
+  const replyBtn = wrap.querySelector('#wa-reply-msg-btn');
+  if (replyBtn) {
+    replyBtn.onclick = () => {
+      wrap.remove();
+      const sName = msgEl.dataset.senderName || 'Message';
+      const preview = textContent || (msgEl.querySelector('img') ? '📷 Photo' : (msgEl.querySelector('.swarg-audio-card') ? '🎤 Voice message' : 'Attachment'));
+      setChatReply({ messageId, senderName: sName, text: preview });
+    };
+  }
   const copyBtn = wrap.querySelector('#wa-copy-msg-btn');
   if (copyBtn) {
     copyBtn.onclick = () => {
@@ -5164,3 +5201,208 @@ window.openChatActionSheet = function(chatId, chatName) {
     }
   });
 })();
+
+
+// ========== SWARG v8.3.0: WHATSAPP REPLY-TO-MESSAGE + SWARG AI CHAT + AI POST POLISH ==========
+window._swargReplyTo = null;
+
+window.setChatReply = function(info) {
+  window._swargReplyTo = info;
+  const bar = document.getElementById('chat-reply-bar');
+  const sEl = document.getElementById('chat-reply-sender');
+  const tEl = document.getElementById('chat-reply-text');
+  if (!bar) return;
+  if (sEl) sEl.textContent = `Replying to ${info.senderName || 'Message'}`;
+  if (tEl) tEl.textContent = (info.text || '').slice(0, 120);
+  bar.classList.remove('hidden');
+  document.getElementById('chat-text-input')?.focus();
+};
+
+window.clearChatReply = function() {
+  window._swargReplyTo = null;
+  document.getElementById('chat-reply-bar')?.classList.add('hidden');
+};
+
+window.jumpToQuotedMessage = function(msgId) {
+  if (!msgId) return;
+  const target = document.querySelector(`.message[data-id="${msgId}"]`);
+  if (!target) return;
+  target.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  target.classList.remove('msg-highlight-flash');
+  void target.offsetWidth;
+  target.classList.add('msg-highlight-flash');
+};
+
+// ---- AI Post Polish inside Create Post Modal ----
+window._swargLastUnpolishedPost = '';
+window.polishPostWithSwargAI = async function() {
+  const ta = document.getElementById('post-content');
+  const btn = document.getElementById('ai-polish-post-btn');
+  if (!ta || !btn) return;
+  const raw = ta.value.trim();
+  if (!raw) {
+    showToast('Pehle kuch likho, phir AI Polish dabao!', 'info');
+    ta.focus();
+    return;
+  }
+  const origHtml = btn.innerHTML;
+  btn.disabled = true;
+  btn.innerHTML = '<i class="fas fa-spinner fa-spin"></i> Polishing...';
+  try {
+    window._swargLastUnpolishedPost = raw;
+    const res = await apiFetch('/api/ai/polish', {
+      method: 'POST',
+      body: JSON.stringify({ text: raw, style: 'polish' })
+    });
+    if (res?.polished) {
+      ta.value = res.polished;
+      showToast('Post polished by Swarg AI ✨', 'success');
+    }
+  } catch (err) {
+    showToast(err.message || 'Swarg AI abhi busy hai, thodi der me try karein.', 'error');
+  } finally {
+    btn.disabled = false;
+    btn.innerHTML = origHtml;
+  }
+};
+
+// ---- Swarg AI Chat Screen (Meta AI Style) ----
+const SWARG_AI_STORAGE_KEY = 'swarg_ai_chat_history_v1';
+
+function getSwargAiHistory() {
+  try {
+    const raw = localStorage.getItem(SWARG_AI_STORAGE_KEY);
+    const parsed = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed) ? parsed.slice(-30) : [];
+  } catch { return []; }
+}
+
+function saveSwargAiHistory(list) {
+  try { localStorage.setItem(SWARG_AI_STORAGE_KEY, JSON.stringify(list.slice(-30))); } catch {}
+}
+
+window.closeSwargAIChat = function() {
+  const ov = document.getElementById('swarg-ai-overlay');
+  if (ov) ov.remove();
+};
+
+window.clearSwargAIChat = function() {
+  saveSwargAiHistory([]);
+  renderSwargAiMessages();
+  showToast('Swarg AI chat cleared', 'info');
+};
+
+function renderSwargAiMessages() {
+  const box = document.getElementById('swarg-ai-messages');
+  if (!box) return;
+  const hist = getSwargAiHistory();
+  if (!hist.length) {
+    box.innerHTML = `
+      <div class="swarg-ai-welcome">
+        <div class="swarg-ai-avatar" style="width:62px;height:62px;font-size:1.7rem;margin:0 auto 12px;">✨</div>
+        <h3 style="margin:0 0 6px;font-size:1.1rem;">Namaste! Main Swarg AI hu</h3>
+        <p style="margin:0 0 14px;font-size:0.84rem;color:var(--text-secondary);">Hinglish, Hindi ya English me kuch bhi poochho — study, ideas, jokes ya coding!</p>
+        <div class="swarg-ai-chips">
+          <button type="button" onclick="sendSwargAIMessage('Ek mast motivation quote batao Hinglish me')">✨ Motivation quote</button>
+          <button type="button" onclick="sendSwargAIMessage('Aaj ke liye ek funny joke sunao')">😂 Funny joke</button>
+          <button type="button" onclick="sendSwargAIMessage('Swarg Social ke liye ek cool bio likh do')">📝 Cool bio likho</button>
+        </div>
+      </div>`;
+    return;
+  }
+  box.innerHTML = hist.map(m => `
+    <div class="message ${m.role === 'user' ? 'own' : 'swarg-ai-bot-msg'}">
+      <div class="msg-text" style="white-space:pre-wrap;">${escapeHtml(m.text)}</div>
+      <div style="display:flex;justify-content:flex-end;margin-top:4px;">
+        <span class="message-time">${formatClock(m.ts || Date.now())}</span>
+      </div>
+    </div>
+  `).join('');
+  box.scrollTop = box.scrollHeight;
+}
+
+window.openSwargAIChat = function() {
+  document.getElementById('swarg-ai-overlay')?.remove();
+  const ov = document.createElement('div');
+  ov.id = 'swarg-ai-overlay';
+  ov.className = 'swarg-ai-overlay';
+  ov.innerHTML = `
+    <div class="chat-header" style="padding:12px 14px;border-bottom:1px solid var(--border);display:flex;align-items:center;justify-content:space-between;background:var(--bg-elevated);">
+      <div style="display:flex;align-items:center;gap:10px;">
+        <button type="button" class="btn-icon" onclick="closeSwargAIChat()" aria-label="Back"><i class="fas fa-arrow-left"></i></button>
+        <div class="swarg-ai-avatar" style="width:40px;height:40px;font-size:1.1rem;">✨</div>
+        <div>
+          <div style="font-weight:700;font-size:0.98rem;">Swarg AI <span class="swarg-ai-pill">AI</span></div>
+          <div style="font-size:0.74rem;color:#a78bfa;">Always online · Powered by Gemini</div>
+        </div>
+      </div>
+      <button type="button" class="btn-icon" onclick="clearSwargAIChat()" title="Clear chat"><i class="fas fa-trash-alt"></i></button>
+    </div>
+    <div id="swarg-ai-messages" class="chat-messages" style="flex:1;overflow-y:auto;padding:14px;"></div>
+    <div class="chat-input-area" style="padding:10px 12px;border-top:1px solid var(--border);background:var(--bg-elevated);">
+      <input type="text" id="swarg-ai-input" placeholder="Ask Swarg AI anything..." autocomplete="off">
+      <button type="button" id="swarg-ai-send" onclick="sendSwargAIMessage()" aria-label="Send"><i class="fas fa-paper-plane"></i></button>
+    </div>
+  `;
+  document.body.appendChild(ov);
+  renderSwargAiMessages();
+  const inp = document.getElementById('swarg-ai-input');
+  inp?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); sendSwargAIMessage(); }
+  });
+  inp?.focus();
+};
+
+window.sendSwargAIMessage = async function(presetText) {
+  const inp = document.getElementById('swarg-ai-input');
+  const sendBtn = document.getElementById('swarg-ai-send');
+  const text = (typeof presetText === 'string' ? presetText : (inp?.value || '')).trim();
+  if (!text) return;
+  if (inp) inp.value = '';
+
+  const hist = getSwargAiHistory();
+  const historyForApi = hist.slice(-8).map(h => ({ role: h.role, text: h.text }));
+  hist.push({ role: 'user', text, ts: Date.now() });
+  saveSwargAiHistory(hist);
+  renderSwargAiMessages();
+
+  const box = document.getElementById('swarg-ai-messages');
+  const typing = document.createElement('div');
+  typing.id = 'swarg-ai-typing';
+  typing.className = 'message swarg-ai-bot-msg';
+  typing.innerHTML = '<div class="swarg-ai-dots"><span></span><span></span><span></span></div>';
+  box?.appendChild(typing);
+  if (box) box.scrollTop = box.scrollHeight;
+  if (sendBtn) sendBtn.disabled = true;
+
+  try {
+    const res = await apiFetch('/api/ai/chat', {
+      method: 'POST',
+      body: JSON.stringify({ message: text, history: historyForApi })
+    });
+    typing.remove();
+    const updated = getSwargAiHistory();
+    updated.push({ role: 'model', text: res.reply || 'Done!', ts: Date.now() });
+    saveSwargAiHistory(updated);
+    renderSwargAiMessages();
+  } catch (err) {
+    typing.remove();
+    const updated = getSwargAiHistory();
+    updated.push({ role: 'model', text: err.message || 'Swarg AI abhi reply nahi kar paya. Thodi der me try karein.', ts: Date.now() });
+    saveSwargAiHistory(updated);
+    renderSwargAiMessages();
+  } finally {
+    if (sendBtn) sendBtn.disabled = false;
+  }
+};
+
+// Hook Swarg AI overlay & action sheets into Android Back button
+if (typeof window.swargHandleBack === 'function') {
+  const _prevBackV83 = window.swargHandleBack;
+  window.swargHandleBack = function() {
+    if (document.getElementById('swarg-ai-overlay')) { closeSwargAIChat(); return 'handled'; }
+    if (document.getElementById('msg-action-sheet')) { document.getElementById('msg-action-sheet').remove(); return 'handled'; }
+    if (document.getElementById('chat-action-sheet')) { document.getElementById('chat-action-sheet').remove(); return 'handled'; }
+    return _prevBackV83();
+  };
+}

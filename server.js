@@ -27,7 +27,105 @@ const CallLog = require('./models/CallLog');
 
 const app = express();
 const server = http.createServer(app);
-const io = socketIo(server, { cors: { origin: '*' }, maxHttpBufferSize: 10 * 1024 * 1024 });
+const ALLOWED_ORIGINS = new Set([
+  'https://swargsocial.hiamar.online',
+  'https://social.swarg.space',
+  'https://swarg.space',
+  'https://swarg.online',
+  'http://localhost:3000',
+  'http://localhost:5000',
+  'https://localhost',
+  'capacitor://localhost'
+]);
+function isAllowedOrigin(origin) {
+  if (!origin || origin === 'null') return true; // Native Android WebView / mobile clients
+  if (ALLOWED_ORIGINS.has(origin)) return true;
+  if (/^https:\/\/[a-z0-9-]+\.(hiamar\.online|swarg\.space|swarg\.online|onrender\.com)$/i.test(origin)) return true;
+  return false;
+}
+const io = socketIo(server, {
+  cors: {
+    origin: (origin, cb) => cb(null, isAllowedOrigin(origin)),
+    methods: ['GET', 'POST']
+  },
+  maxHttpBufferSize: 10 * 1024 * 1024
+});
+
+// ---- AES-256-GCM Chat Database Encryption (Backward-Compatible) ----
+const CHAT_ENC_SECRET = crypto
+  .createHash('sha256')
+  .update(String(process.env.CHAT_ENC_KEY || process.env.JWT_SECRET || 'swarg-social-default-enc-key-2026'))
+  .digest();
+const ENC_PREFIX = 'enc:v1:';
+
+function encryptMsgText(plain) {
+  if (typeof plain !== 'string' || !plain) return plain || '';
+  if (plain.startsWith(ENC_PREFIX)) return plain;
+  try {
+    const iv = crypto.randomBytes(12);
+    const cipher = crypto.createCipheriv('aes-256-gcm', CHAT_ENC_SECRET, iv);
+    const enc = Buffer.concat([cipher.update(plain, 'utf8'), cipher.final()]);
+    const tag = cipher.getAuthTag();
+    return `${ENC_PREFIX}${iv.toString('base64')}:${tag.toString('base64')}:${enc.toString('base64')}`;
+  } catch {
+    return plain;
+  }
+}
+
+function decryptMsgText(val) {
+  if (typeof val !== 'string' || !val.startsWith(ENC_PREFIX)) return val || '';
+  try {
+    const parts = val.slice(ENC_PREFIX.length).split(':');
+    if (parts.length !== 3) return val;
+    const iv = Buffer.from(parts[0], 'base64');
+    const tag = Buffer.from(parts[1], 'base64');
+    const data = Buffer.from(parts[2], 'base64');
+    const decipher = crypto.createDecipheriv('aes-256-gcm', CHAT_ENC_SECRET, iv);
+    decipher.setAuthTag(tag);
+    return Buffer.concat([decipher.update(data), decipher.final()]).toString('utf8');
+  } catch {
+    return val;
+  }
+}
+
+function decryptMessageObj(m) {
+  if (!m) return m;
+  const copy = { ...m };
+  if (typeof copy.content === 'string') copy.content = decryptMsgText(copy.content);
+  if (copy.replyTo && typeof copy.replyTo.text === 'string') {
+    copy.replyTo = { ...copy.replyTo, text: decryptMsgText(copy.replyTo.text) };
+  }
+  return copy;
+}
+
+// ---- Gentle Anti-Spam Rate Limiter (Generous for humans, blocks bots) ----
+const rateLimitBuckets = new Map();
+setInterval(() => {
+  const now = Date.now();
+  for (const [k, v] of rateLimitBuckets.entries()) {
+    if (now > v.resetAt) rateLimitBuckets.delete(k);
+  }
+}, 5 * 60 * 1000).unref();
+
+function createRateLimiter({ windowMs, max, keyPrefix, message }) {
+  return (req, res, next) => {
+    const ip = (req.headers['x-forwarded-for'] || req.ip || 'unknown').toString().split(',')[0].trim();
+    const id = req.user?._id ? `u:${req.user._id}` : `ip:${ip}`;
+    const key = `${keyPrefix}:${id}`;
+    const now = Date.now();
+    let entry = rateLimitBuckets.get(key);
+    if (!entry || now > entry.resetAt) {
+      entry = { count: 1, resetAt: now + windowMs };
+      rateLimitBuckets.set(key, entry);
+      return next();
+    }
+    entry.count += 1;
+    if (entry.count > max) {
+      return res.status(429).json({ error: message || 'Too many requests. Thoda ruk kar try karein.' });
+    }
+    return next();
+  };
+}
 
 // Track online users (declared before Socket.io handlers)
 const onlineUsers = new Map(); // userId -> socketId
@@ -150,6 +248,9 @@ app.use((req, res, next) => {
 
 app.use(express.json({ limit: '15mb' }));
 app.use(express.urlencoded({ extended: true, limit: '15mb' }));
+app.use('/api/auth/login', createRateLimiter({ windowMs: 10 * 60 * 1000, max: 30, keyPrefix: 'auth_login', message: 'Too many login attempts. Please wait a few minutes.' }));
+app.use('/api/auth/register', createRateLimiter({ windowMs: 15 * 60 * 1000, max: 15, keyPrefix: 'auth_reg', message: 'Too many signup attempts. Please wait a few minutes.' }));
+app.use('/api/', createRateLimiter({ windowMs: 60 * 1000, max: 350, keyPrefix: 'api_gen', message: 'Too many requests. Please slow down for a moment.' }));
 app.use(express.static(path.join(__dirname, 'public'), {
   maxAge: '1h',
   setHeaders: (res, filePath) => {
@@ -566,6 +667,131 @@ const ownerMiddleware = (req, res, next) => {
 };
 
 // ========== Health Check ==========
+
+// ---- Swarg AI (Powered by Google Gemini Free Tier) ----
+const aiDailyUsage = new Map(); // userId:YYYY-MM-DD -> count
+const AI_DAILY_LIMIT = 30;
+const aiRateLimiter = createRateLimiter({
+  windowMs: 60 * 1000,
+  max: 8,
+  keyPrefix: 'swarg_ai_rpm',
+  message: 'Thoda ruk kar agla sawal poochhein (max 8/min).'
+});
+
+function checkAiDailyQuota(userId) {
+  const dayKey = `${userId}:${new Date().toISOString().slice(0, 10)}`;
+  const used = aiDailyUsage.get(dayKey) || 0;
+  if (used >= AI_DAILY_LIMIT) return { allowed: false, remaining: 0 };
+  aiDailyUsage.set(dayKey, used + 1);
+  return { allowed: true, remaining: AI_DAILY_LIMIT - (used + 1) };
+}
+
+async function callSwargGemini(contents, systemText) {
+  const apiKey = (process.env.GEMINI_API_KEY || '').trim();
+  if (!apiKey) {
+    throw Object.assign(new Error('Swarg AI is not configured yet. Please add GEMINI_API_KEY in Render.'), { status: 503 });
+  }
+  const models = [
+    'gemini-3.5-flash-lite',
+    'gemini-3.8-flash',
+    'gemini-2.5-flash-lite',
+    'gemini-2.5-flash',
+    'gemini-2.0-flash'
+  ];
+  let lastErr = null;
+  for (const model of models) {
+    try {
+      const resp = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': apiKey
+        },
+        body: JSON.stringify({
+          systemInstruction: { parts: [{ text: systemText }] },
+          contents,
+          generationConfig: { temperature: 0.7, maxOutputTokens: 600 }
+        })
+      });
+      if (resp.ok) {
+        const data = await resp.json();
+        const text = data?.candidates?.[0]?.content?.parts?.map(p => p.text || '').join('').trim();
+        if (text) return { reply: text, model };
+      } else {
+        const errBody = await resp.text().catch(() => '');
+        if (resp.status === 429) {
+          lastErr = Object.assign(new Error('Swarg AI abhi thoda busy hai (free limit). Thodi der me try karein!'), { status: 429 });
+          continue;
+        }
+        lastErr = Object.assign(new Error(`Gemini error (${resp.status})`), { status: resp.status, detail: errBody.slice(0, 200) });
+      }
+    } catch (e) {
+      lastErr = e;
+    }
+  }
+  throw lastErr || new Error('Swarg AI temporarily unavailable.');
+}
+
+app.post('/api/ai/chat', authMiddleware, aiRateLimiter, async (req, res) => {
+  try {
+    const message = String(req.body?.message || '').trim();
+    if (!message) return res.status(400).json({ error: 'Message is required' });
+    if (message.length > 2000) return res.status(400).json({ error: 'Message too long (max 2000 chars)' });
+
+    const quota = checkAiDailyQuota(req.user._id.toString());
+    if (!quota.allowed) {
+      return res.status(429).json({ error: `Aaj ki ${AI_DAILY_LIMIT} Swarg AI messages limit poori ho gayi hai. Kal phir try karein!` });
+    }
+
+    const rawHist = Array.isArray(req.body?.history) ? req.body.history.slice(-8) : [];
+    const contents = rawHist
+      .filter(h => h && typeof h.text === 'string' && h.text.trim())
+      .map(h => ({
+        role: h.role === 'model' ? 'model' : 'user',
+        parts: [{ text: h.text.trim().slice(0, 1000) }]
+      }));
+    contents.push({ role: 'user', parts: [{ text: message }] });
+
+    const sysPrompt = `You are Swarg AI, the friendly built-in AI assistant inside Swarg Social (a social & messaging platform created by Amar Kumar). Reply concisely, warmly, and naturally in the same language the user writes in (Hinglish, Hindi, or English). Keep answers mobile-friendly and easy to read.`;
+    const out = await callSwargGemini(contents, sysPrompt);
+    res.json({ reply: out.reply, remainingToday: quota.remaining });
+  } catch (err) {
+    console.error('Swarg AI chat error:', err.message, err.detail || '');
+    res.status(err.status || 500).json({ error: err.message || 'Swarg AI could not reply right now.' });
+  }
+});
+
+app.post('/api/ai/polish', authMiddleware, aiRateLimiter, async (req, res) => {
+  try {
+    const text = String(req.body?.text || '').trim();
+    const style = String(req.body?.style || 'polish').trim();
+    if (!text) return res.status(400).json({ error: 'Pehle thoda text likho, phir AI Polish dabao!' });
+    if (text.length > 1500) return res.status(400).json({ error: 'Text too long' });
+
+    const quota = checkAiDailyQuota(req.user._id.toString());
+    if (!quota.allowed) {
+      return res.status(429).json({ error: 'Aaj ki AI limit poori ho gayi hai. Kal phir try karein!' });
+    }
+
+    const styleNote = style === 'funny'
+      ? 'Make it witty, fun, and engaging with 1-2 suitable emojis.'
+      : style === 'shayari'
+        ? 'Turn this feeling into a short, heartfelt 2-4 line Hinglish/Hindi shayari.'
+        : 'Polish and improve this social media post so it reads crisp, engaging, and natural in the same language the user wrote in. Add 1-2 relevant hashtags if helpful.';
+
+    const out = await callSwargGemini(
+      [{ role: 'user', parts: [{ text: `Rewrite this post:
+
+${text}` }] }],
+      `You are Swarg AI Post Assistant. ${styleNote} Return ONLY the final ready-to-post text with no quotes or intro.`
+    );
+    res.json({ polished: out.reply, remainingToday: quota.remaining });
+  } catch (err) {
+    console.error('Swarg AI polish error:', err.message, err.detail || '');
+    res.status(err.status || 500).json({ error: err.message || 'Could not polish post right now.' });
+  }
+});
+
 app.get('/api/health', (req, res) => {
   res.json({
     status: 'ok',
@@ -704,7 +930,7 @@ io.on('connection', (socket) => {
 
   socket.on('private message', async (data) => {
     try {
-      const { to, content, media } = data;
+      const { to, content, media, replyTo } = data;
       if (!to || (!content && (!media || !media.length))) return;
       if (String(to) === 'deleted' || !mongoose.Types.ObjectId.isValid(to)) {
         socket.emit('message error', { error: "You can't message a Deleted Account." });
@@ -747,12 +973,21 @@ io.on('connection', (socket) => {
         chat = new Chat({ participants: [socket.userId, to] });
         await chat.save();
       }
+      const cleanReply = replyTo && (replyTo.text || replyTo.senderName)
+        ? {
+            messageId: String(replyTo.messageId || '').slice(0, 64),
+            senderName: String(replyTo.senderName || '').slice(0, 80),
+            text: encryptMsgText(String(replyTo.text || '').slice(0, 300))
+          }
+        : undefined;
+      const plainContent = content || '';
       const message = new Message({
         chat: chat._id,
         sender: socket.userId,
-        content: content || '',
+        content: encryptMsgText(plainContent),
         media: processedMedia,
-        readBy: [socket.userId]
+        readBy: [socket.userId],
+        ...(cleanReply ? { replyTo: cleanReply } : {})
       });
       await message.save();
       const chatExtra = await Chat.collection.findOne({ _id: chat._id }, { projection: { disappearing24h: 1 } });
@@ -777,8 +1012,9 @@ io.on('connection', (socket) => {
         fromVerified: message.sender.verified,
         fromOwner: message.sender.ownerBadge,
         fromBroadcast: message.sender.isBroadcast,
-        content: message.content,
+        content: plainContent,
         media: message.media,
+        replyTo: cleanReply ? { ...cleanReply, text: decryptMsgText(cleanReply.text) } : undefined,
         createdAt: message.createdAt,
         status: 'sent'
       };
@@ -797,7 +1033,7 @@ io.on('connection', (socket) => {
       socket.emit('message sent', { _id: message._id, chatId: chat._id, createdAt: message.createdAt });
 
       if (to.toString() !== socket.userId.toString() && !isMutedForRecipient) {
-        sendPushToUser(to, { title: message.sender.name, body: message.content || (processedMedia[0]?.type === 'audio' ? '🎤 Voice message' : 'Sent a photo'), icon: message.sender.profilePic || '', tag: `swarg-pm-${socket.userId}` });
+        sendPushToUser(to, { title: message.sender.name, body: plainContent || (processedMedia[0]?.type === 'audio' ? '🎤 Voice message' : 'Sent a photo'), icon: message.sender.profilePic || '', tag: `swarg-pm-${socket.userId}` });
       }
     } catch (err) {
       console.error('Socket private message error:', err);
@@ -806,7 +1042,7 @@ io.on('connection', (socket) => {
 
   socket.on('group message', async (data) => {
     try {
-      const { groupId, content, media } = data;
+      const { groupId, content, media, replyTo } = data;
       if (!groupId || (!content && (!media || !media.length))) return;
       const group = await Group.findById(groupId);
       if (!group || !group.members.some(m => m.toString() === socket.userId.toString())) return;
@@ -833,12 +1069,21 @@ io.on('connection', (socket) => {
         }
       }
 
+      const cleanReply = replyTo && (replyTo.text || replyTo.senderName)
+        ? {
+            messageId: String(replyTo.messageId || '').slice(0, 64),
+            senderName: String(replyTo.senderName || '').slice(0, 80),
+            text: encryptMsgText(String(replyTo.text || '').slice(0, 300))
+          }
+        : undefined;
+      const plainContent = content || '';
       const message = new Message({
         group: groupId,
         sender: socket.userId,
-        content: content || '',
+        content: encryptMsgText(plainContent),
         media: processedMedia,
-        readBy: [socket.userId]
+        readBy: [socket.userId],
+        ...(cleanReply ? { replyTo: cleanReply } : {})
       });
       await message.save();
       group.lastMessage = message._id;
@@ -853,8 +1098,9 @@ io.on('connection', (socket) => {
         fromAvatar: message.sender.profilePic,
         fromVerified: message.sender.verified,
         fromOwner: message.sender.ownerBadge,
-        content: message.content,
+        content: plainContent,
         media: message.media,
+        replyTo: cleanReply ? { ...cleanReply, text: decryptMsgText(cleanReply.text) } : undefined,
         createdAt: message.createdAt,
         groupId
       });
@@ -872,7 +1118,7 @@ io.on('connection', (socket) => {
         const inserted = await Notification.insertMany(notifs);
         inserted.forEach(n => {
           io.to(n.user.toString()).emit('new notification', { notification: n });
-          sendPushToUser(n.user, { title: group.name, body: `${message.sender.name}: ${message.content || '📷 Photo'}`, tag: `swarg-gm-${groupId}` });
+          sendPushToUser(n.user, { title: group.name, body: `${message.sender.name}: ${plainContent || '📷 Photo'}`, tag: `swarg-gm-${groupId}` });
         });
       }
     } catch (err) {
@@ -2033,6 +2279,17 @@ app.get('/api/users/:identifier', authMiddleware, async (req, res) => {
       delete userObj.email;
     }
     if (!dpAllowed) userObj.profilePic = '';
+    if (!isSelfView && userObj.privacy && typeof userObj.privacy === 'object') {
+      const pFields = ['bio', 'work', 'education', 'location', 'relationship'];
+      for (const pf of pFields) {
+        const lvl = userObj.privacy[pf];
+        if (lvl === 'private' || lvl === 'nobody') {
+          userObj[pf] = '';
+        } else if ((lvl === 'friends' || lvl === 'contacts') && !isFollowing) {
+          userObj[pf] = '';
+        }
+      }
+    }
     res.json({
       ...userObj,
       followersCount,
@@ -2459,7 +2716,7 @@ app.get('/api/groups', authMiddleware, async (req, res) => {
       .populate('members', 'name username profilePic verified ownerBadge')
       .populate('lastMessage')
       .lean();
-    res.json(groups);
+    res.json(groups.map(g => g.lastMessage ? { ...g, lastMessage: decryptMessageObj(g.lastMessage) } : g));
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -3411,7 +3668,7 @@ app.get('/api/chats', authMiddleware, async (req, res) => {
       return {
         _id: c._id,
         otherUser: other,
-        lastMessage: c.lastMessage,
+        lastMessage: c.lastMessage ? decryptMessageObj(c.lastMessage) : c.lastMessage,
         updatedAt: c.updatedAt,
         disappearing24h: disMap.get(c._id.toString()) || false,
         isMuted: mutedSet.has(c._id.toString()),
@@ -3597,12 +3854,15 @@ app.get('/api/chats/:chatId/messages', authMiddleware, async (req, res) => {
         io.to(msg.sender._id.toString()).emit('message read', { messageId: msg._id });
       }
     }
-    res.json(messages.map(m => ({
-      ...m,
-      sender: (m.sender && !m.sender.isDeactivated)
-        ? m.sender
-        : { _id: 'deleted', name: 'Deleted Account', username: 'deleted_account', profilePic: '', isDeletedAccount: true }
-    })));
+    res.json(messages.map(m => {
+      const dm = decryptMessageObj(m);
+      return {
+        ...dm,
+        sender: (dm.sender && !dm.sender.isDeactivated)
+          ? dm.sender
+          : { _id: 'deleted', name: 'Deleted Account', username: 'deleted_account', profilePic: '', isDeletedAccount: true }
+      };
+    }));
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -3620,7 +3880,7 @@ app.get('/api/groups/:groupId/messages', authMiddleware, async (req, res) => {
       { group: group._id, readBy: { $ne: req.user._id } },
       { $addToSet: { readBy: req.user._id } }
     );
-    res.json(messages.filter(m => m.sender));
+    res.json(messages.filter(m => m.sender).map(m => decryptMessageObj(m)));
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
