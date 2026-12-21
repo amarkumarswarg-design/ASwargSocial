@@ -4,13 +4,13 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
   <title>Swarg Social — Connect, Share, Chat &amp; Call</title>
-  <meta name="description" content="Swarg Social is a fast, modern social platform by Amar Kumar with posts, stories, real-time encrypted chats, HD voice &amp; video calls, and Swarg AI.">
+  <meta name="description" content="Swarg Social is a fast, modern social platform by Amar Kumar with posts, stories, real-time chats encrypted at rest, HD voice &amp; video calls, and Swarg AI.">
   <link rel="icon" type="image/png" sizes="192x192" href="/icons/icon-192.png">
   <link rel="icon" type="image/png" sizes="512x512" href="/icons/icon-512.png">
   <link rel="apple-touch-icon" href="/icons/icon-192.png">
   <meta property="og:site_name" content="Swarg Social">
   <meta property="og:title" content="Swarg Social">
-  <meta property="og:description" content="Connect, share posts &amp; stories, chat with AES-256 encryption, make HD calls, and ask Swarg AI — created by Amar Kumar.">
+  <meta property="og:description" content="Connect, share posts &amp; stories, chat with database encryption at rest, make HD calls, and ask Swarg AI — created by Amar Kumar.">
   <meta property="og:image" content="https://swargsocial.hiamar.online/icons/icon-512.png">
   <meta property="og:type" content="website">
   <script type="application/ld+json">
@@ -21,7 +21,7 @@
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.2/css/all.min.css">
   <link href="https://cdnjs.cloudflare.com/ajax/libs/cropperjs/1.5.13/cropper.min.css" rel="stylesheet">
-  <link rel="stylesheet" href="/style.css?v=8.3.2">
+  <link rel="stylesheet" href="/style.css?v=8.4.0">
   <script src="https://accounts.google.com/gsi/client" async defer></script>
 </head>
 <body>
@@ -798,8 +798,9 @@
       <video id="remote-video" class="remote-video hidden" autoplay playsinline></video>
       <video id="local-video" class="local-video hidden" autoplay playsinline muted></video>
       <div class="call-info-card">
-        <div id="call-avatar-box"></div>
+        <div id="call-avatar-box" class="call-avatar-ring"></div>
         <h3 id="call-peer-name">Calling...</h3>
+        <div id="call-peer-meta" class="call-peer-meta hidden"></div>
         <p id="call-status-text">Ringing...</p>
       </div>
       <div class="call-controls">
@@ -831,6 +832,6 @@
   <script src="https://cdnjs.cloudflare.com/ajax/libs/cropperjs/1.5.13/cropper.min.js"></script>
     <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-app-compat.js"></script>
   <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-auth-compat.js"></script>
-  <script src="/app.js?v=8.3.2"></script>
+  <script src="/app.js?v=8.4.0"></script>
 </body>
 </html>

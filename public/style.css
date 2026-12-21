@@ -2636,3 +2636,69 @@ body.theme-light .wa-react-bar {
 }
 
 .swarg-ai-overlay, #swarg-ai-messages { overscroll-behavior: contain; touch-action: pan-y; }
+
+/* v8.4.0: Fix clipped notification badge numbers on ALL bottom nav tabs */
+.bottom-nav,
+.bottom-nav .nav-item,
+.bottom-nav .nav-icon-wrap {
+  overflow: visible !important;
+}
+.bottom-nav .nav-item .nav-badge {
+  position: absolute !important;
+  top: -7px !important;
+  right: -12px !important;
+  min-width: 18px !important;
+  height: 18px !important;
+  line-height: 1 !important;
+  padding: 0 5px !important;
+  border-radius: 999px !important;
+  background: #ef4444 !important;
+  color: #ffffff !important;
+  font-size: 0.65rem !important;
+  font-weight: 700 !important;
+  display: inline-flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  white-space: nowrap !important;
+  z-index: 20 !important;
+  box-sizing: border-box !important;
+  border: 2px solid #0e1220 !important;
+  pointer-events: none !important;
+}
+.bottom-nav .nav-item .nav-badge.hidden {
+  display: none !important;
+}
+body.theme-light .bottom-nav .nav-item .nav-badge {
+  border-color: #ffffff !important;
+}
+
+/* v8.4.0: Full-screen WhatsApp-style incoming call card */
+.call-overlay {
+  position: fixed !important;
+  inset: 0 !important;
+  width: 100vw !important;
+  height: 100dvh !important;
+  z-index: 20000 !important;
+}
+.call-avatar-ring {
+  padding: 6px;
+  border-radius: 50%;
+  background: linear-gradient(135deg, #6366f1, #ec4899);
+  box-shadow: 0 0 36px rgba(139, 92, 246, 0.55);
+  margin: 0 auto 14px;
+  display: inline-flex;
+}
+.call-peer-meta {
+  font-size: 0.9rem;
+  color: #c4b5fd;
+  margin: 4px 0 8px;
+  letter-spacing: 0.2px;
+}
+#call-peer-name {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  font-size: 1.5rem;
+  margin: 4px 0;
+}

@@ -26,6 +26,14 @@ const Notification = require('./models/Notification');
 const CallLog = require('./models/CallLog');
 
 const app = express();
+app.set('trust proxy', 1);
+// Lightweight security headers (P2 #9)
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  next();
+});
 const server = http.createServer(app);
 const ALLOWED_ORIGINS = new Set([
   'https://swargsocial.hiamar.online',
@@ -40,7 +48,7 @@ const ALLOWED_ORIGINS = new Set([
 function isAllowedOrigin(origin) {
   if (!origin || origin === 'null') return true; // Native Android WebView / mobile clients
   if (ALLOWED_ORIGINS.has(origin)) return true;
-  if (/^https:\/\/[a-z0-9-]+\.(hiamar\.online|swarg\.space|swarg\.online|onrender\.com)$/i.test(origin)) return true;
+  if (/^https:\/\/[a-z0-9-]+\.(hiamar\.online|swarg\.space|swarg\.online)$/i.test(origin)) return true;
   return false;
 }
 const io = socketIo(server, {
@@ -54,8 +62,9 @@ const io = socketIo(server, {
 // ---- AES-256-GCM Chat Database Encryption (Backward-Compatible) ----
 const CHAT_ENC_SECRET = crypto
   .createHash('sha256')
-  .update(String(process.env.CHAT_ENC_KEY || process.env.JWT_SECRET || 'swarg-social-default-enc-key-2026'))
+  .update(String(process.env.CHAT_ENC_KEY || process.env.JWT_SECRET))
   .digest();
+if (!process.env.CHAT_ENC_KEY) { console.warn('⚠️ CHAT_ENC_KEY not set separately — using JWT_SECRET for chat DB encryption at rest.'); }
 const ENC_PREFIX = 'enc:v1:';
 
 function encryptMsgText(plain) {
@@ -109,7 +118,7 @@ setInterval(() => {
 
 function createRateLimiter({ windowMs, max, keyPrefix, message }) {
   return (req, res, next) => {
-    const ip = (req.headers['x-forwarded-for'] || req.ip || 'unknown').toString().split(',')[0].trim();
+    const ip = String(req.ip || req.socket?.remoteAddress || 'unknown').replace(/^::ffff:/, '').trim();
     const id = req.user?._id ? `u:${req.user._id}` : `ip:${ip}`;
     const key = `${keyPrefix}:${id}`;
     const now = Date.now();
@@ -420,7 +429,7 @@ mongoose.connect(process.env.MONGO_URI, {
   .catch(err => console.error('❌ MongoDB connection error:', err));
 
 const JWT_SECRET = process.env.JWT_SECRET;
-const AI_TEST_KEY = process.env.AI_TEST_KEY || 'SWARG_QA_2026';
+const AI_TEST_KEY = (process.env.AI_TEST_KEY || '').trim(); // Disabled in production unless env var is explicitly set
 const VAPID_PUBLIC_KEY = (process.env.VAPID_PUBLIC_KEY || '').trim();
 const VAPID_PRIVATE_KEY = (process.env.VAPID_PRIVATE_KEY || '').trim();
 const VAPID_SUBJECT = process.env.VAPID_SUBJECT || 'mailto:admin@swargsocial.hiamar.online';
@@ -882,7 +891,7 @@ async function triggerSwargAiPostReply(postId, userPrompt, triggeringUser, extra
 app.get('/api/health', (req, res) => {
   res.json({
     status: 'ok',
-    version: '6.1',
+    version: '8.4.0',
     pushEnabled,
     uptime: Math.floor(process.uptime()),
     dbState: mongoose.connection.readyState
@@ -996,7 +1005,14 @@ io.on('connection', (socket) => {
     }
   }
 
-  socket.on('join group', (groupId) => socket.join(`group_${groupId}`));
+  socket.on('join group', async (groupId) => {
+    try {
+      if (!groupId || !mongoose.Types.ObjectId.isValid(String(groupId))) return;
+      const isMember = await Group.exists({ _id: groupId, members: socket.userId });
+      if (!isMember) return;
+      socket.join(`group_${groupId}`);
+    } catch {}
+  });
   socket.on('leave group', (groupId) => socket.leave(`group_${groupId}`));
 
   socket.on('typing', (data) => {
@@ -1263,9 +1279,26 @@ io.on('connection', (socket) => {
     if (!data?.to || !data?.offer) return;
     const callerId = socket.userId.toString();
     const calleeId = data.to.toString();
+    if (!mongoose.Types.ObjectId.isValid(calleeId)) return;
     const callType = data.callType === 'video' ? 'video' : 'audio';
-    const callerName = data.callerName || 'Swarg User';
 
+    // P1 #3: Always load verified caller identity from DB (never trust client-sent name/avatar)
+    let callerDoc = null;
+    try {
+      callerDoc = await User.findById(callerId).select('name username ssn profilePic verified ownerBadge isDeactivated').lean();
+    } catch {}
+    if (!callerDoc || callerDoc.isDeactivated) {
+      socket.emit('call:end', { from: calleeId, reason: 'error' });
+      return;
+    }
+    const callerName = callerDoc.name || 'Swarg User';
+    const callerUsername = callerDoc.username || '';
+    const callerSsn = callerDoc.ssn || '';
+    const callerAvatar = callerDoc.profilePic || '';
+    const callerVerified = !!callerDoc.verified;
+    const callerOwner = !!callerDoc.ownerBadge;
+
+    // P2 #6: Fail-closed call privacy check
     try {
       const calleePrivacy = await getUserPrivacy(calleeId);
       const allowed = await canViewPrivacy(callerId, calleeId, calleePrivacy.calls);
@@ -1273,7 +1306,10 @@ io.on('connection', (socket) => {
         socket.emit('call:end', { from: calleeId, reason: 'privacy_blocked' });
         return;
       }
-    } catch {}
+    } catch {
+      socket.emit('call:end', { from: calleeId, reason: 'privacy_blocked' });
+      return;
+    }
 
     const createdAt = Date.now();
     let logId = null;
@@ -1297,7 +1333,11 @@ io.on('connection', (socket) => {
       offer: data.offer,
       callType,
       callerName,
-      callerAvatar: data.callerAvatar || '',
+      callerUsername,
+      callerSsn,
+      callerAvatar,
+      callerVerified,
+      callerOwner,
       createdAt,
       logId,
       iceCandidates: []
@@ -1324,7 +1364,11 @@ io.on('connection', (socket) => {
       offer: data.offer,
       callType,
       callerName,
-      callerAvatar: callRecord.callerAvatar
+      callerUsername,
+      callerSsn,
+      callerAvatar,
+      callerVerified,
+      callerOwner
     });
     const callPushPayload = {
       title: callerName,
@@ -1343,6 +1387,11 @@ io.on('connection', (socket) => {
     sendFcmToUser(calleeId, {
       type: 'incoming_call',
       callerName,
+      callerUsername,
+      callerSsn,
+      callerAvatar,
+      callerVerified: String(callerVerified),
+      callerOwner: String(callerOwner),
       callType,
       callId: callerId
     }).catch(() => {});
@@ -1806,6 +1855,12 @@ app.post('/api/auth/register', async (req, res) => {
       return res.status(400).json({ error: 'Name, username, and password are required' });
     }
     const cleanUsername = username.trim().toLowerCase();
+    if (!/^[a-z0-9_]{3,20}$/.test(cleanUsername)) {
+      return res.status(400).json({ error: 'Username must be 3-20 characters (letters, numbers, underscore only)' });
+    }
+    if (String(password).length < 8) {
+      return res.status(400).json({ error: 'Password must be at least 8 characters long' });
+    }
     if (await User.findOne({ username: cleanUsername }).lean()) {
       return res.status(400).json({ error: 'Username already taken' });
     }
@@ -1932,6 +1987,9 @@ app.post('/api/auth/login', async (req, res) => {
 
 // Secret AI Testing Sandbox Login (No public button; controlled by @amar Owner Panel)
 app.post('/api/auth/ai-test', async (req, res) => {
+  if (!AI_TEST_KEY) {
+    return res.status(404).json({ error: 'Not found' });
+  }
   try {
     const enabled = await getAiTestEnabled();
     if (!enabled) {
@@ -2035,7 +2093,6 @@ app.get('/api/admin/overview', authMiddleware, ownerMiddleware, async (req, res)
         onlineCount: onlineUsers.size
       },
       aiTestEnabled,
-      aiTestUrl: `${req.protocol}://${req.get('host')}/?ai_test=${AI_TEST_KEY}`,
       users,
       topPosts
     });
@@ -3809,15 +3866,21 @@ app.get('/api/media/:id', async (req, res) => {
 
     const buf = Buffer.isBuffer(doc.data) ? doc.data : Buffer.from(doc.data.buffer || doc.data);
     const total = buf.length;
-    const mime = doc.mime || 'application/octet-stream';
+    const ALLOWED_INLINE_MIMES = new Set([
+      'image/jpeg', 'image/png', 'image/gif', 'image/webp',
+      'audio/mpeg', 'audio/mp4', 'audio/ogg', 'audio/webm', 'audio/wav',
+      'video/mp4', 'video/webm'
+    ]);
+    const rawMime = String(doc.mime || 'application/octet-stream').toLowerCase().split(';')[0].trim();
+    const isSafeInline = ALLOWED_INLINE_MIMES.has(rawMime);
+    const mime = isSafeInline ? rawMime : 'application/octet-stream';
 
     res.setHeader('Content-Type', mime);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Accept-Ranges', 'bytes');
     res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
-    if (doc.name) {
-      const safeName = String(doc.name).replace(/[^a-zA-Z0-9._ -]/g, '_');
-      res.setHeader('Content-Disposition', `inline; filename="${safeName}"`);
-    }
+    const safeName = String(doc.name || 'file').replace(/[^a-zA-Z0-9._ -]/g, '_');
+    res.setHeader('Content-Disposition', `${isSafeInline ? 'inline' : 'attachment'}; filename="${safeName}"`);
 
     const range = req.headers.range;
     if (range) {

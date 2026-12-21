@@ -675,11 +675,28 @@ function stopRingtone() {
   ringtoneInterval = null;
 }
 
-function showCallOverlay({ name, avatar, status, isIncoming, isVideo }) {
+function showCallOverlay({ name, username, ssn, avatar, verified, ownerBadge, status, isIncoming, isVideo }) {
   const overlay = document.getElementById('call-overlay');
-  document.getElementById('call-peer-name').textContent = name || 'Swarg User';
+  const nameEl = document.getElementById('call-peer-name');
+  if (nameEl) {
+    const badgeHtml = typeof getBadgesHtml === 'function' ? getBadgesHtml({ verified, ownerBadge }) : '';
+    nameEl.innerHTML = `${escapeHtml(name || 'Swarg User')} ${badgeHtml}`;
+  }
+  const metaEl = document.getElementById('call-peer-meta');
+  if (metaEl) {
+    const parts = [];
+    if (username) parts.push(`@${escapeHtml(username)}`);
+    if (ssn) parts.push(escapeHtml(ssn));
+    if (parts.length) {
+      metaEl.textContent = parts.join(' · ');
+      metaEl.classList.remove('hidden');
+    } else {
+      metaEl.textContent = '';
+      metaEl.classList.add('hidden');
+    }
+  }
   document.getElementById('call-status-text').textContent = status || 'Connecting...';
-  document.getElementById('call-avatar-box').innerHTML = getAvatarHtml({ name, profilePic: avatar }, 84);
+  document.getElementById('call-avatar-box').innerHTML = getAvatarHtml({ name, profilePic: avatar }, 118);
   document.getElementById('call-accept-wrap')?.classList.toggle('hidden', !isIncoming);
   document.getElementById('call-cam-wrap')?.classList.toggle('hidden', !isVideo);
   document.getElementById('call-flip-wrap')?.classList.toggle('hidden', !isVideo);
@@ -705,7 +722,11 @@ function handleIncomingCallOffer(data) {
   }
   showCallOverlay({
     name: data.callerName || 'Incoming Call',
+    username: data.callerUsername || '',
+    ssn: data.callerSsn || '',
     avatar: data.callerAvatar || '',
+    verified: !!data.callerVerified,
+    ownerBadge: !!data.callerOwner,
     status: data.callType === 'video' ? 'Incoming Video Call...' : 'Incoming Voice Call...',
     isIncoming: true,
     isVideo: data.callType === 'video'
