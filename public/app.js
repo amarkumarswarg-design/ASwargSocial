@@ -1599,14 +1599,32 @@ function bindStaticListeners() {
     const file = e.target.files?.[0];
     if (!file) return;
     try {
-      const dataUrl = await compressImageFile(file, 1200, 0.82);
-      pendingPostMedia = [{ url: dataUrl, type: 'image' }];
-      document.getElementById('post-media-preview').innerHTML = `
-        <div style="position:relative; display:inline-block;">
-          <img src="${dataUrl}" style="max-width:100%; max-height:220px; border-radius:14px;">
-          <button type="button" onclick="pendingPostMedia=[]; document.getElementById('post-media-preview').innerHTML='';" style="position:absolute;top:8px;right:8px;background:rgba(0,0,0,0.7);color:#fff;border:none;width:28px;height:28px;border-radius:50%;cursor:pointer;">×</button>
-        </div>
-      `;
+      const isVideo = (file.type && file.type.startsWith('video/')) || /\.(mp4|mov|webm|mkv|m4v)$/i.test(file.name);
+      if (isVideo) {
+        if (file.size > 95 * 1024 * 1024) {
+          showToast('Video 95 MB se chhota hona chahiye.', 'error');
+          e.target.value = '';
+          return;
+        }
+        const previewUrl = URL.createObjectURL(file);
+        pendingPostMedia = [{ _file: file, _previewUrl: previewUrl, type: 'video', name: file.name }];
+        document.getElementById('post-media-preview').innerHTML = `
+          <div style="position:relative; display:inline-block; width:100%;">
+            <video src="${previewUrl}" controls playsinline style="max-width:100%; max-height:240px; border-radius:14px; background:#000;"></video>
+            <button type="button" onclick="if(pendingPostMedia[0]?._previewUrl) URL.revokeObjectURL(pendingPostMedia[0]._previewUrl); pendingPostMedia=[]; document.getElementById('post-media-preview').innerHTML='';" style="position:absolute;top:8px;right:8px;background:rgba(0,0,0,0.7);color:#fff;border:none;width:28px;height:28px;border-radius:50%;cursor:pointer;">×</button>
+          </div>
+        `;
+      } else {
+        const blob = await compressImageToBlob(file, 2048, 0.88);
+        const previewUrl = URL.createObjectURL(blob);
+        pendingPostMedia = [{ _blob: blob, _previewUrl: previewUrl, type: 'image', name: file.name }];
+        document.getElementById('post-media-preview').innerHTML = `
+          <div style="position:relative; display:inline-block;">
+            <img src="${previewUrl}" style="max-width:100%; max-height:220px; border-radius:14px;">
+            <button type="button" onclick="if(pendingPostMedia[0]?._previewUrl) URL.revokeObjectURL(pendingPostMedia[0]._previewUrl); pendingPostMedia=[]; document.getElementById('post-media-preview').innerHTML='';" style="position:absolute;top:8px;right:8px;background:rgba(0,0,0,0.7);color:#fff;border:none;width:28px;height:28px;border-radius:50%;cursor:pointer;">×</button>
+          </div>
+        `;
+      }
     } catch (err) {
       showToast(err.message, 'error');
     }
@@ -2193,11 +2211,36 @@ async function submitNewPost() {
   }
 
   const btn = document.getElementById('submit-post');
+  const origBtnText = btn.textContent;
   btn.disabled = true;
   try {
     showLoading();
+    const readyMedia = [];
+    for (const item of pendingPostMedia) {
+      if (item._file || item._blob) {
+        const isVid = item.type === 'video';
+        const uploadTarget = item._file || item._blob;
+        try {
+          const uploaded = await uploadFileDirectToCloudinary(uploadTarget, {
+            folder: 'swarg_social/posts',
+            resourceType: isVid ? 'video' : 'image',
+            filename: item.name || (isVid ? 'post.mp4' : 'post.webp'),
+            onProgress: (pct) => { btn.textContent = `Uploading ${pct}%...`; }
+          });
+          readyMedia.push({ url: uploaded.url, publicId: uploaded.publicId, type: isVid ? 'video' : 'image' });
+        } catch (directErr) {
+          if (isVid) throw directErr;
+          const fallbackDataUrl = await blobToDataUrl(uploadTarget);
+          readyMedia.push({ url: fallbackDataUrl, type: 'image' });
+        }
+        if (item._previewUrl) { try { URL.revokeObjectURL(item._previewUrl); } catch {} }
+      } else {
+        readyMedia.push(item);
+      }
+    }
+    btn.textContent = origBtnText;
     const visibility = document.getElementById('post-visibility')?.value || 'public';
-    const payload = { content, media: pendingPostMedia, visibility };
+    const payload = { content, media: readyMedia, visibility };
     if (pollOptions.length >= 2) payload.poll = { options: pollOptions };
     await apiFetch('/api/posts', { method: 'POST', body: JSON.stringify(payload) });
     hideLoading();
@@ -2209,6 +2252,7 @@ async function submitNewPost() {
     hideLoading();
     showToast(err.message, 'error');
   } finally {
+    btn.textContent = origBtnText;
     btn.disabled = false;
   }
 }
@@ -3451,7 +3495,7 @@ function renderChatWindowShell({ avatarHtml, titleHtml, subtitleText, subtitleCo
           <button type="button" class="btn-icon" onclick="clearChatReply()" aria-label="Cancel reply"><i class="fas fa-times"></i></button>
         </div>
         <div class="chat-input-area">
-          <input type="file" id="chat-media-input" accept="image/*,audio/*,.pdf,.doc,.docx,.txt,.zip" hidden onchange="sendChatImage(event)">
+          <input type="file" id="chat-media-input" accept="image/*,video/*,audio/*,.pdf,.doc,.docx,.txt,.zip" hidden onchange="sendChatImage(event)">
           <input type="text" id="chat-text-input" placeholder="Type a message..." autocomplete="off">
           <button type="button" class="btn-icon" onclick="startVoiceRecording()" title="Voice Message"><i class="fas fa-microphone"></i></button>
           <button type="button" class="btn-icon" onclick="document.getElementById('chat-media-input').click()" title="Send Photo, Song, PDF or File"><i class="fas fa-paperclip"></i></button>
@@ -3622,6 +3666,9 @@ function appendMessageToChat(m, scroll = true) {
           <audio preload="metadata" src="${escapeHtml(item.url)}" style="display:none;"></audio>
         </div>
       </div>`;
+    }
+    if (item.type === 'video') {
+      return `<video src="${escapeHtml(item.url)}" controls playsinline preload="metadata" style="max-width:100%;max-height:280px;border-radius:12px;margin-top:4px;display:block;background:#000;"></video>`;
     }
     if (item.type === 'file') {
       const sz = item.size ? (item.size > 1048576 ? (item.size/1048576).toFixed(1)+' MB' : Math.max(1, Math.round(item.size/1024))+' KB') : '';
