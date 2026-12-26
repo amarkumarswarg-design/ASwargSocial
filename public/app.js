@@ -3781,58 +3781,66 @@ async function sendChatImage(e) {
   e.target.value = '';
   if (!file || !targetChat || !socket) return;
 
-  if (file.size > 10 * 1024 * 1024) {
-    showToast('File 10 MB se chhoti honi chahiye.', 'error');
-    return;
-  }
+  const isImage = !!(file.type && file.type.startsWith('image/'));
+  const isVideo = !!(file.type && file.type.startsWith('video/')) || /\.(mp4|mov|webm|mkv|m4v)$/i.test(file.name);
+  const isAudio = !!(file.type && file.type.startsWith('audio/')) || /\.(mp3|m4a|wav|ogg|aac|flac)$/i.test(file.name);
 
+  if (isVideo && file.size > 95 * 1024 * 1024) { showToast('Video 95 MB se chhota hona chahiye.', 'error'); return; }
+  if (isAudio && file.size > 95 * 1024 * 1024) { showToast('Audio 95 MB se chhota hona chahiye.', 'error'); return; }
+  if (!isImage && !isVideo && !isAudio && file.size > 10 * 1024 * 1024) { showToast('Document file 10 MB se chhoti honi chahiye.', 'error'); return; }
+
+  let previewUrl = '';
   try {
-    let dataUrl = '';
-    let mediaType = 'file';
-    if (file.type && file.type.startsWith('image/')) {
-      mediaType = 'image';
-      dataUrl = await compressImageFile(file, 960, 0.72);
-    } else {
-      if ((file.type && file.type.startsWith('audio/')) || /\.(mp3|m4a|wav|ogg|aac|flac)$/i.test(file.name)) {
-        mediaType = 'audio';
-      } else {
-        mediaType = 'file';
-      }
-      dataUrl = await new Promise((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onerror = () => reject(new Error('Could not read file'));
-        reader.onload = () => resolve(reader.result);
-        reader.readAsDataURL(file);
-      });
-    }
+    let uploadBlob = file, mediaType = 'file', cldResourceType = 'raw';
+    if (isImage) { mediaType = 'image'; cldResourceType = 'image'; uploadBlob = await compressImageToBlob(file, 1920, 0.86); }
+    else if (isVideo) { mediaType = 'video'; cldResourceType = 'video'; }
+    else if (isAudio) { mediaType = 'audio'; cldResourceType = 'video'; }
 
+    previewUrl = URL.createObjectURL(uploadBlob);
     appendMessageToChat({
       _pending: true,
       sender: currentUser,
       content: '',
-      media: [{ url: dataUrl, type: mediaType, name: file.name, size: file.size, mime: file.type }],
+      media: [{ url: previewUrl, type: mediaType, name: file.name, size: uploadBlob.size || file.size, mime: uploadBlob.type || file.type }],
       createdAt: new Date().toISOString()
     });
 
-    const uploaded = await apiFetch('/api/chat/upload', {
-      method: 'POST',
-      body: JSON.stringify({ dataUrl, type: mediaType, filename: file.name })
-    });
-    if (!uploaded?.media?.url) throw new Error('Server upload failed');
+    const updatePendingStatus = (txt) => {
+      const pends = document.querySelectorAll('.message.own[data-pending="true"]');
+      const st = pends[pends.length - 1]?.querySelector('.message-status');
+      if (st) st.textContent = txt;
+    };
 
-    if (targetChat.type === 'private') {
-      socket.emit('private message', { to: targetChat.id, content: '', media: [uploaded.media] });
-    } else {
-      socket.emit('group message', { groupId: targetChat.id, content: '', media: [uploaded.media] });
+    let mediaObj = null;
+    try {
+      const uploaded = await uploadFileDirectToCloudinary(uploadBlob, {
+        folder: 'swarg_social/messages',
+        resourceType: cldResourceType,
+        filename: file.name,
+        onProgress: (pct) => updatePendingStatus(`${pct}%`)
+      });
+      mediaObj = { url: uploaded.url, publicId: uploaded.publicId || '', type: mediaType, name: file.name, size: uploaded.bytes || uploadBlob.size || file.size, mime: uploadBlob.type || file.type };
+    } catch (directErr) {
+      if ((uploadBlob.size || file.size) > 4 * 1024 * 1024) throw directErr;
+      const dataUrl = await blobToDataUrl(uploadBlob);
+      const uploaded = await apiFetch('/api/chat/upload', { method: 'POST', body: JSON.stringify({ dataUrl, type: mediaType, filename: file.name }) });
+      if (!uploaded?.media?.url) throw new Error('Server upload failed');
+      mediaObj = uploaded.media;
     }
+
+    if (targetChat.type === 'private') socket.emit('private message', { to: targetChat.id, content: '', media: [mediaObj] });
+    else socket.emit('group message', { groupId: targetChat.id, content: '', media: [mediaObj] });
   } catch (err) {
-    const pend = document.querySelector('.message.own[data-pending="true"]');
+    const pends = document.querySelectorAll('.message.own[data-pending="true"]');
+    const pend = pends[pends.length - 1];
     if (pend) {
       pend.style.opacity = '0.55';
       const st = pend.querySelector('.message-status');
       if (st) { st.textContent = '⚠ Failed'; st.style.color = '#ef4444'; }
     }
     showToast('Send failed: ' + (err.message || 'Network error'), 'error');
+  } finally {
+    if (previewUrl) setTimeout(() => { try { URL.revokeObjectURL(previewUrl); } catch {} }, 60000);
   }
 }
 
