@@ -3905,6 +3905,36 @@ app.get('/api/media/:id', async (req, res) => {
   }
 });
 
+const ALLOWED_UPLOAD_FOLDERS = new Set([
+  'swarg_social/posts',
+  'swarg_social/messages',
+  'swarg_social/stories',
+  'swarg_social/avatars',
+  'swarg_social/covers',
+  'swarg_social/groups'
+]);
+
+app.post('/api/upload/sign', authMiddleware, (req, res) => {
+  try {
+    const cloudName = process.env.CLOUDINARY_CLOUD_NAME;
+    const apiKey = process.env.CLOUDINARY_API_KEY;
+    const apiSecret = process.env.CLOUDINARY_API_SECRET;
+    if (!cloudName || !apiKey || !apiSecret) {
+      return res.status(503).json({ error: 'Cloudinary storage not configured' });
+    }
+    const requestedFolder = String(req.body?.folder || 'swarg_social/messages').trim();
+    const folder = ALLOWED_UPLOAD_FOLDERS.has(requestedFolder) ? requestedFolder : 'swarg_social/messages';
+    const requestedType = String(req.body?.resourceType || 'auto').trim().toLowerCase();
+    const resourceType = ['image', 'video', 'raw', 'auto'].includes(requestedType) ? requestedType : 'auto';
+    const timestamp = Math.round(Date.now() / 1000);
+    const signature = cloudinary.utils.api_sign_request({ folder, timestamp }, apiSecret);
+    return res.json({ ok: true, cloudName, apiKey, timestamp, signature, folder, resourceType });
+  } catch (err) {
+    console.error('Upload sign error:', err.message || err);
+    return res.status(500).json({ error: 'Could not prepare upload signature' });
+  }
+});
+
 app.post('/api/chat/upload', authMiddleware, async (req, res) => {
   try {
     const { dataUrl, type, filename } = req.body || {};
@@ -3952,6 +3982,9 @@ app.post('/api/chat/upload', authMiddleware, async (req, res) => {
     }
 
     // Fast, guaranteed MongoDB media store -> tiny /api/media/:id URL (works for Photos, Voice Notes, PDFs, Songs!)
+    if (buffer.length > 4 * 1024 * 1024) {
+      return res.status(413).json({ error: 'File too large for database fallback (max 4 MB).' });
+    }
     const media = await storeMediaInMongo(buffer, mime, filename || '', mediaType);
     res.json({ ok: true, media });
   } catch (err) {
