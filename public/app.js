@@ -170,35 +170,152 @@ function showPopup(title, message, showCancel = false) {
   });
 }
 
-function compressImageFile(file, maxWidth = 1200, quality = 0.82) {
-  return new Promise((resolve, reject) => {
-    if (!file) return reject(new Error('No file'));
-    if (file.size > 12 * 1024 * 1024) {
-      return reject(new Error('Image is too large (max 12MB)'));
-    }
-    const reader = new FileReader();
-    reader.onerror = () => reject(new Error('Failed to read image'));
-    reader.onload = (e) => {
-      const img = new Image();
-      img.onerror = () => resolve(e.target.result);
-      img.onload = () => {
-        let { width, height } = img;
-        if (width > maxWidth) {
-          height = Math.round((height * maxWidth) / width);
-          width = maxWidth;
-        }
-        const canvas = document.createElement('canvas');
-        canvas.width = width;
-        canvas.height = height;
-        const ctx = canvas.getContext('2d');
-        ctx.drawImage(img, 0, 0, width, height);
-        resolve(canvas.toDataURL('image/jpeg', quality));
-      };
-      img.src = e.target.result;
-    };
-    reader.readAsDataURL(file);
+let _webpEncodeSupportedCache = null;
+
+function detectWebpEncodeSupport() {
+  if (_webpEncodeSupportedCache !== null) return Promise.resolve(_webpEncodeSupportedCache);
+  return new Promise((resolve) => {
+    try {
+      const c = document.createElement('canvas');
+      c.width = 1; c.height = 1;
+      if (!c.toBlob) { _webpEncodeSupportedCache = false; return resolve(false); }
+      c.toBlob((blob) => {
+        _webpEncodeSupportedCache = !!(blob && blob.type === 'image/webp');
+        resolve(_webpEncodeSupportedCache);
+      }, 'image/webp', 0.8);
+    } catch { _webpEncodeSupportedCache = false; resolve(false); }
   });
 }
+
+function blobToDataUrl(blob) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error('Failed to read image data'));
+    reader.onload = () => resolve(reader.result);
+    reader.readAsDataURL(blob);
+  });
+}
+
+function canvasToBlobAsync(canvas, mimeType, quality) {
+  return new Promise((resolve, reject) => {
+    if (!canvas.toBlob) {
+      try {
+        const dataUrl = canvas.toDataURL(mimeType, quality);
+        const bin = atob(dataUrl.split(',')[1]);
+        const arr = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+        return resolve(new Blob([arr], { type: mimeType }));
+      } catch (e) { return reject(e); }
+    }
+    canvas.toBlob((blob) => blob ? resolve(blob) : reject(new Error('Canvas encoding failed')), mimeType, quality);
+  });
+}
+
+async function compressImageToBlob(file, maxWidth = 2048, quality = 0.88) {
+  if (!file) throw new Error('No file selected');
+  const MAX_SAFE_BYTES = 8.5 * 1024 * 1024;
+  const isStandardWebImage = /^image\/(jpeg|jpg|png|webp)$/i.test(file.type || '');
+  let source = null, origW = 0, origH = 0, objectUrl = null;
+  try {
+    if (typeof createImageBitmap === 'function') {
+      try {
+        source = file.size > 4 * 1024 * 1024
+          ? await createImageBitmap(file, { resizeWidth: maxWidth, resizeQuality: 'high' })
+          : await createImageBitmap(file);
+        origW = source.width; origH = source.height;
+      } catch { source = null; }
+    }
+    if (!source) {
+      objectUrl = URL.createObjectURL(file);
+      source = await new Promise((resolve, reject) => {
+        const img = new Image();
+        img.onload = () => resolve(img);
+        img.onerror = () => reject(new Error('Unsupported or corrupted image'));
+        img.src = objectUrl;
+      });
+      origW = source.naturalWidth || source.width;
+      origH = source.naturalHeight || source.height;
+    }
+    if (isStandardWebImage && file.size <= 2 * 1024 * 1024 && Math.max(origW, origH) <= maxWidth) {
+      return file;
+    }
+    const canWebp = await detectWebpEncodeSupport();
+    const outMime = canWebp ? 'image/webp' : 'image/jpeg';
+    let targetMax = Math.min(maxWidth, 3840);
+    const qualities = [quality, Math.max(0.76, quality - 0.08), 0.70, 0.62];
+    for (let s = 0; s < 3; s++) {
+      let w = origW, h = origH;
+      if (Math.max(w, h) > targetMax) {
+        if (w >= h) { h = Math.max(1, Math.round((h * targetMax) / w)); w = targetMax; }
+        else { w = Math.max(1, Math.round((w * targetMax) / h)); h = targetMax; }
+      }
+      const canvas = document.createElement('canvas');
+      canvas.width = w; canvas.height = h;
+      const ctx = canvas.getContext('2d');
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = 'high';
+      if (outMime === 'image/jpeg') { ctx.fillStyle = '#ffffff'; ctx.fillRect(0, 0, w, h); }
+      ctx.drawImage(source, 0, 0, w, h);
+      for (const q of qualities) {
+        const blob = await canvasToBlobAsync(canvas, outMime, q);
+        if (blob && blob.size <= MAX_SAFE_BYTES) return blob;
+      }
+      targetMax = Math.round(targetMax * 0.72);
+    }
+    throw new Error('Could not compress image under 10 MB');
+  } finally {
+    if (source && typeof source.close === 'function') { try { source.close(); } catch {} }
+    if (objectUrl) { try { URL.revokeObjectURL(objectUrl); } catch {} }
+  }
+}
+
+async function compressImageFile(file, maxWidth = 2048, quality = 0.88) {
+  const blob = await compressImageToBlob(file, maxWidth, quality);
+  return blobToDataUrl(blob);
+}
+
+async function uploadFileDirectToCloudinary(fileOrBlob, { folder = 'swarg_social/messages', resourceType = 'auto', filename = '', onProgress = null } = {}) {
+  const sign = await apiFetch('/api/upload/sign', {
+    method: 'POST',
+    body: JSON.stringify({ folder, resourceType })
+  });
+  if (!sign?.ok || !sign.cloudName || !sign.signature) {
+    throw new Error(sign?.error || 'Could not initialize direct upload');
+  }
+  const endpointType = sign.resourceType || resourceType || 'auto';
+  const uploadUrl = `https://api.cloudinary.com/v1_1/${encodeURIComponent(sign.cloudName)}/${encodeURIComponent(endpointType)}/upload`;
+  const formData = new FormData();
+  formData.append('file', fileOrBlob, filename || fileOrBlob.name || (endpointType === 'video' ? 'video.mp4' : 'upload.webp'));
+  formData.append('api_key', sign.apiKey);
+  formData.append('timestamp', String(sign.timestamp));
+  formData.append('signature', sign.signature);
+  formData.append('folder', sign.folder);
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', uploadUrl, true);
+    xhr.upload.onprogress = (ev) => {
+      if (ev.lengthComputable && typeof onProgress === 'function') {
+        onProgress(Math.min(99, Math.round((ev.loaded / ev.total) * 100)));
+      }
+    };
+    xhr.onerror = () => reject(new Error('Network error during upload'));
+    xhr.ontimeout = () => reject(new Error('Upload timed out'));
+    xhr.timeout = 180000;
+    xhr.onload = () => {
+      try {
+        const res = JSON.parse(xhr.responseText || '{}');
+        if (xhr.status >= 200 && xhr.status < 300 && res.secure_url) {
+          if (typeof onProgress === 'function') onProgress(100);
+          resolve({ url: res.secure_url, publicId: res.public_id || '', bytes: res.bytes || fileOrBlob.size || 0, resourceType: res.resource_type || endpointType });
+        } else {
+          reject(new Error(res?.error?.message || `Upload failed (${xhr.status})`));
+        }
+      } catch { reject(new Error(`Upload failed (${xhr.status})`)); }
+    };
+    xhr.send(formData);
+  });
+}
+
 
 async function apiFetch(url, options = {}) {
   const headers = { ...(options.headers || {}) };
